@@ -1108,7 +1108,14 @@ pub fn filmic_hdr(img: &mut Image, clip: Option<&[u8]>) {
     for (i, px) in img.px_mut().iter_mut().enumerate() {
         let out = filmic_px(*px, Range::Hdr, curve_hdr);
         let doubt = clip.map_or(0.0, |c| c[i] as f32 / 255.0);
-        *px = if doubt > 0.0 { bleached(out, filmic_px(*px, Range::Sdr, curve), doubt) } else { out };
+        // Below where the ordinary curve starts to bleach, the two are one.
+        if doubt <= 0.0 && px[0].max(px[1]).max(px[2]) < HDR_BLEACHES {
+            *px = out;
+            continue;
+        }
+        let ordinary = filmic_px(*px, Range::Sdr, curve);
+        let out = if doubt > 0.0 { bleached(out, ordinary, doubt) } else { out };
+        *px = no_dimmer(out, ordinary);
     }
 }
 
@@ -1154,6 +1161,24 @@ pub fn smooth_clipped(img: &mut Image, clip: &[u8]) {
             above.pop_front();
         }
     }
+}
+
+/// The scene level below which `filmic` bleaches nothing: its curve is under
+/// 0.55 there.
+const HDR_BLEACHES: f32 = 0.4;
+
+/// `px`, at the lightness of `least` if it has less: bleaching a bright
+/// saturated colour gives it light its own hue does not have, and an HDR
+/// picture is not to be dimmer than the ordinary one for keeping the hue.
+fn no_dimmer(px: [f32; 3], least: [f32; 3]) -> [f32; 3] {
+    // Not luminance, which a channel below zero makes too little of.
+    let lightness = |p: [f32; 3]| kit::rgb_to_oklab_px(p[0], p[1], p[2]).0;
+    let (l, want) = (lightness(px), lightness(least));
+    if l <= EPS || l >= want {
+        return px;
+    }
+    let top = px[0].max(px[1]).max(px[2]);
+    px.map(|v| v * (want / l).powi(3).min(kit::HDR_PEAK / top.max(EPS)))
 }
 
 /// `px` with its chroma, for its lightness, brought down to `to`'s, by `share`.
@@ -1802,6 +1827,26 @@ mod tests {
         assert!(Range::Hdr.primaries(held).iter().all(|v| *v <= kit::HDR_PEAK * HELD_TOP_RGB + 1e-3), "{held:?}");
         assert!(held[0] > held[1] && held[1] > held[2]);
         assert_eq!(free, [kit::HDR_PEAK; 3]);
+    }
+
+    /// A bright saturated colour keeps its hue on an HDR screen without being
+    /// dimmer than the ordinary picture, and goes on rising.
+    #[test]
+    fn a_bright_colour_is_never_dimmer_in_hdr() {
+        for colour in [[0.15, 0.3, 1.0], [1.0, 0.1, 0.08], [1.0, 0.45, 0.08], [0.6, 0.1, 1.0]] {
+            let mut last = 0.0;
+            for i in 1..400 {
+                let light = colour.map(|c: f32| c * i as f32 * 0.01);
+                let (mut sdr, mut hdr) = (Image::filled(1, 1, light), Image::filled(1, 1, light));
+                filmic(&mut sdr);
+                filmic_hdr(&mut hdr, None);
+                let light_of = |p: &[f32]| kit::rgb_to_oklab_px(p[0], p[1], p[2]).0;
+                let (ys, yh) = (light_of(&sdr.d), light_of(&hdr.d));
+                assert!(yh >= ys * 0.999, "{light:?}: {yh} against {ys}");
+                assert!(yh >= last, "{light:?} turned back");
+                last = yh;
+            }
+        }
     }
 
     /// A lattice in what was clipped is averaged out, and what was not clipped

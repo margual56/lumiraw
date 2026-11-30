@@ -1428,6 +1428,32 @@ fn denoise_skipped(on: bool, measured: f32) -> &'static str {
     if !on { "switched_off" } else if measured > 0.01 { "turned_down" } else { "clean_enough" }
 }
 
+/// The hue bright blues lean from most (Oklab, 235°, as its cosine and sine), how
+/// far from it they still do (50°, as a cosine), how far they are turned back
+/// there (8°), and the lightness from and to which a blue is a bright one.
+const BLUE_HUE: (f32, f32) = (-0.573_576, -0.819_152);
+const BLUE_REACH: f32 = 0.642_788;
+const BLUE_TURN: f32 = 0.139_626;
+const BLUE_LIGHT: (f32, f32) = (0.4, 0.75);
+
+/// A colour with the lean toward violet taken out of its bright blue. A curve
+/// on every channel, a camera's, turns a bright blue toward cyan; ours, which
+/// keeps the hue, leaves skies and water several degrees past where the camera's
+/// own pictures, and people editing the same raws, have them.
+#[inline]
+fn truer_blue(l: f32, a: f32, b: f32) -> (f32, f32) {
+    // How near the hue is, as a cosine: what is nowhere near is left as it is.
+    let chroma = (a * a + b * b).sqrt();
+    let near = a * BLUE_HUE.0 + b * BLUE_HUE.1;
+    if near <= BLUE_REACH * chroma || l <= BLUE_LIGHT.0 {
+        return (a, b);
+    }
+    let turn = BLUE_TURN * kit::smoothstep(BLUE_REACH, 1.0, near / chroma)
+        * kit::smoothstep(BLUE_LIGHT.0, BLUE_LIGHT.1, l);
+    let (sin, cos) = turn.sin_cos();
+    (a * cos + b * sin, b * cos - a * sin)
+}
+
 /// Levels, contrast, vibrance, denoising and sharpening in Oklab.
 pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharpen_sigma: f32,
                         focus_sigma: f32, render_scale: f32,
@@ -1444,6 +1470,7 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
             a.d[i] = 0.0;
             b.d[i] = 0.0;
         }
+        (a.d[i], b.d[i]) = truer_blue(lightness.d[i], a.d[i], b.d[i]);
     }
 
     // Black/white point.
@@ -1955,6 +1982,30 @@ mod tests {
         assert_eq!(o.apply(-9.0, -11.0), -9.0, "no frame saw it");
         assert_eq!(Opening::fitting(-3.85, -5.96, -11.0, 0.0).apply(-6.0, -6.0), -6.0);
         assert_eq!(Opening::fitting(-3.0, -4.0, -11.0, 1.0).gain, 0.0, "already open");
+    }
+
+    /// Bright blues are turned toward cyan, and nothing else is: the hues stay in
+    /// order, the chroma stays, and so do dark blues, greys and other colours.
+    #[test]
+    fn bright_blues_are_turned_from_violet_and_nothing_else_is() {
+        let turned = |l: f32, hue: f32| {
+            let (b, a) = hue.to_radians().sin_cos();
+            let (x, y) = truer_blue(l, 0.1 * a, 0.1 * b);
+            assert!((x.hypot(y) - 0.1).abs() < 1e-6, "the chroma moved");
+            y.atan2(x).to_degrees().rem_euclid(360.0)
+        };
+        assert!((turned(0.8, 235.0) - 227.0).abs() < 0.1);
+        assert!((turned(0.3, 235.0) - 235.0).abs() < 1e-3, "a dark blue");
+        for hue in [0.0, 30.0, 110.0, 150.0, 180.0, 290.0, 330.0] {
+            assert!((turned(0.8, hue) - hue).abs() < 1e-3, "{hue} turned");
+        }
+        let mut last = 0.0;
+        for i in 0..720 {
+            let hue = turned(0.8, 170.0 + i as f32 * 0.2);
+            assert!(hue > last, "the hues turned over at {hue}");
+            last = hue;
+        }
+        assert_eq!(truer_blue(0.8, 0.0, 0.0), (0.0, 0.0));
     }
 
     /// The roll-off toward a held highlight's ceiling leaves what is below its

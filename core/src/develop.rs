@@ -397,6 +397,18 @@ impl Development {
     /// `render` has to squeeze under white.
     pub fn render_hdr(&mut self, settings: &Settings, long_edge: Option<usize>, crop: bool,
                       progress: Option<&mut dyn FnMut(f32, &str)>) -> Image {
+        self.render_in(Range::Hdr, settings, long_edge, crop, progress)
+    }
+
+    /// Develop the picture in Display P3 (`kit::Range::Wide`): what `render`
+    /// develops, with the colours it has no room for.
+    pub fn render_wide(&mut self, settings: &Settings, long_edge: Option<usize>, crop: bool,
+                       progress: Option<&mut dyn FnMut(f32, &str)>) -> Image {
+        self.render_in(Range::Wide, settings, long_edge, crop, progress)
+    }
+
+    fn render_in(&mut self, range: Range, settings: &Settings, long_edge: Option<usize>,
+                 crop: bool, progress: Option<&mut dyn FnMut(f32, &str)>) -> Image {
         if long_edge.is_none() {
             self.release_region();
         }
@@ -407,14 +419,16 @@ impl Development {
         };
         let key = self.graded_key(settings, long_edge, crop);
         let mut report = Report::new();
-        let rgb = match self.graded_hdr.as_ref().filter(|g| long_edge.is_some() && g.key == key) {
+        // Only an HDR picture is previewed, and looked at again.
+        let keep = long_edge.is_some() && range == Range::Hdr;
+        let rgb = match self.graded_hdr.as_ref().filter(|g| keep && g.key == key) {
             Some(g) => g.image.clone(),
             None => {
                 let masks = self.masks_for(settings);
-                let (rgb, decided, _) = self.grade_frame(settings, long_edge, crop, Range::Hdr,
+                let (rgb, decided, _) = self.grade_frame(settings, long_edge, crop, range,
                                                          Some(decided), &masks, progress,
                                                          &mut report);
-                if long_edge.is_some() {
+                if keep {
                     self.graded_hdr = Some(Graded { key, image: rgb.clone(),
                                                     report: Report::new(), decided });
                 }
@@ -422,7 +436,7 @@ impl Development {
             }
         };
         let window = Window::whole(&rgb);
-        finish(rgb, settings, window, Range::Hdr, &mut report)
+        finish(rgb, settings, window, range, &mut report)
     }
 
     /// Everything before `finish`: the frame corrected, framed and graded, with

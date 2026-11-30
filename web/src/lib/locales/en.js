@@ -254,6 +254,7 @@ export default {
   'cube.forget': 'Forget this table',
   'colour.space': 'Colour space',
   'colour.srgb': 'sRGB, for screens and the web',
+  'colour.p3': 'Display P3, for screens with more colours than sRGB',
   'colour.hdr': 'HDR, for screens that can show it',
   'colour.cmyk': 'CMYK, for print (JPEG or TIFF)',
   'colour.profile': 'Printer’s profile',

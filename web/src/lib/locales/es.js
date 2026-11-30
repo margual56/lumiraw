@@ -253,6 +253,7 @@ export default {
   'cube.forget': 'Olvidar esta tabla',
   'colour.space': 'Espacio de color',
   'colour.srgb': 'sRGB, para pantallas y la web',
+  'colour.p3': 'Display P3, para pantallas con más colores que sRGB',
   'colour.hdr': 'HDR, para pantallas que puedan mostrarlo',
   'colour.cmyk': 'CMYK, para imprenta (JPEG o TIFF)',
   'colour.profile': 'Perfil de la imprenta',

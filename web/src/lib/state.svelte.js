@@ -210,10 +210,11 @@ export const setSpace = (space) => { app.colour[spaceFor] = space; };
 const space = $derived.by(() => {
   const chosen = app.colour[spaceFor];
   if (cmykOk && chosen === 'cmyk') return `cmyk:${app.colour.intent}`;
-  return chosen === 'hdr' ? 'hdr' : 'srgb';
+  return ['hdr', 'p3'].includes(chosen) ? chosen : 'srgb';
 });
 export const exportSpace = () => space;
 export const exportsHdr = () => space === 'hdr';
+export const exportsP3 = () => space === 'p3';
 export const exportsCmyk = () => space.startsWith('cmyk');
 // What will be written in HDR is previewed in HDR, but for a proof: print has no
 // HDR. The steps that show it key their pictures on it; framing does not.

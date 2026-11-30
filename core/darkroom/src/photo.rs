@@ -43,17 +43,20 @@ pub enum ColourSpace {
     Srgb,
     /// Through the printer's profile (see `colour`), with this intent.
     Cmyk(crate::Intent),
+    /// Display P3 (not WebP).
+    P3,
     /// For an HDR screen (JPEG, 16-bit PNG and TIFF only).
     Hdr,
 }
 
 impl ColourSpace {
-    /// `srgb`, `hdr`, or `cmyk:` and an intent (`cmyk:relative`); CMYK without an
+    /// `srgb`, `p3`, `hdr`, or `cmyk:` and an intent (`cmyk:relative`); CMYK without an
     /// intent is perceptual, and anything else is sRGB.
     pub fn from_code(code: &str) -> ColourSpace {
         match code.split_once(':').map_or((code, ""), |(s, i)| (s, i)) {
             ("cmyk", intent) => ColourSpace::Cmyk(
                 crate::Intent::from_id(intent).unwrap_or(crate::Intent::Perceptual)),
+            ("p3", _) => ColourSpace::P3,
             ("hdr", _) => ColourSpace::Hdr,
             _ => ColourSpace::Srgb,
         }
@@ -192,6 +195,10 @@ impl Photo {
         // Refused before the development, not after it.
         match export.space {
             ColourSpace::Srgb => {}
+            ColourSpace::P3 if export.format == "webp" => {
+                return Err("WebP is written in sRGB".into());
+            }
+            ColourSpace::P3 => {}
             ColourSpace::Cmyk(intent) => crate::colour::with_profile(|p| {
                 output::check_space(&export.format, output::Space::Cmyk(p, intent))
             })?,
@@ -210,7 +217,10 @@ impl Photo {
                 Some(b) => Some(&mut **b),
                 None => None,
             };
-            self.dev.render(edit, export.long_edge, true, inner).0
+            match export.space {
+                ColourSpace::P3 => self.dev.render_wide(edit, export.long_edge, true, inner),
+                _ => self.dev.render(edit, export.long_edge, true, inner).0,
+            }
         };
         let (width, height) = (image.w, image.h);
         let captured = self.captured();
@@ -227,6 +237,9 @@ impl Photo {
                 ColourSpace::Hdr => unreachable!("returned above"),
                 ColourSpace::Srgb => {
                     output::save_in(&image, fmt, quality, meta, modified, output::Space::Srgb)?
+                }
+                ColourSpace::P3 => {
+                    output::save_in(&image, fmt, quality, meta, modified, output::Space::P3)?
                 }
                 ColourSpace::Cmyk(intent) => crate::colour::with_profile(|profile| {
                     let space = output::Space::Cmyk(profile, intent);

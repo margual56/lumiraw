@@ -471,7 +471,7 @@ function profile() {
   return readJson();
 }
 
-/** `space` is 'srgb', 'hdr', or 'cmyk:' and an intent, as `exportSpace` gives it. */
+/** `space` is 'srgb', 'p3', 'hdr', or 'cmyk:' and an intent, as `exportSpace` gives it. */
 async function exportImage({ settings, format, quality, max_size, original_name,
                              space = 'srgb' }) {
   // There is no clock in the wasm, so the host passes the time in.

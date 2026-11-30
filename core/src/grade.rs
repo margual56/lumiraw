@@ -710,7 +710,7 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
                                  "given_back_ev": round_to(given, 2)}));
     let release = d.release;
     let shoulder = d.bright.and_then(|b| match range {
-        Range::Sdr => Shoulder::fitting(b, range),
+        Range::Sdr | Range::Wide => Shoulder::fitting(b, range),
         Range::Hdr => Shoulder::fitting(release.apply(b + given), range),
     });
     let info = match shoulder {
@@ -721,7 +721,7 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
     report.add("tone mapping", info);
     if factor >= 0.995 && (detail_boost - 1.0).abs() < 1e-3 && given <= 0.0
         && shoulder.is_none() && held.is_none() && d.opening.gain <= 0.0
-        && (range == Range::Sdr || release.gain <= 0.0) {
+        && (range != Range::Hdr || release.gain <= 0.0) {
         return factor;
     }
     let ceiling = HeldCeiling::new(range);
@@ -1015,7 +1015,7 @@ impl Shoulder {
     /// is there already.
     fn fitting(bright: f32, range: Range) -> Option<Shoulder> {
         let (knee, top) = match range {
-            Range::Sdr => (SHOULDER_KNEE.log2(), SHOULDER_TOP.log2()),
+            Range::Sdr | Range::Wide => (SHOULDER_KNEE.log2(), SHOULDER_TOP.log2()),
             Range::Hdr => (HDR_KNEE.log2(), HDR_SHOULDER_TOP.log2()),
         };
         let (x, t) = (bright - knee, top - knee);
@@ -1191,7 +1191,7 @@ struct HeldCeiling {
 impl HeldCeiling {
     fn new(range: Range) -> HeldCeiling {
         let x = match range {
-            Range::Sdr => {
+            Range::Sdr | Range::Wide => {
                 // The scene level the curve takes to the top: the positive root of
                 // (t C - A) x² + (t D - B) x + t E = 0.
                 let [a, b, c, d, e] = FILMIC;
@@ -1216,8 +1216,13 @@ impl HeldCeiling {
 
 /// Scene-linear -> display-linear with a filmic shoulder.
 pub fn filmic(img: &mut Image) {
+    filmic_in(img, Range::Sdr)
+}
+
+/// `filmic`, with its colours inside what `range` can show.
+fn filmic_in(img: &mut Image, range: Range) {
     for px in img.px_mut() {
-        *px = filmic_px(*px, Range::Sdr, curve);
+        *px = filmic_px(*px, range, curve);
     }
 }
 
@@ -1893,7 +1898,7 @@ pub fn process(mut img: Image, settings: &Settings, args: ProcessArgs, report: &
     report.add("filters", json!({"count": settings.filters.len()}));
     step(&mut progress, &mut mark);
     match range {
-        Range::Sdr => filmic(&mut img),
+        Range::Sdr | Range::Wide => filmic_in(&mut img, range),
         Range::Hdr => {
             let clip = vouched.as_ref().map(|v| v.clip.as_slice());
             // Reduced, the frame has been averaged already.

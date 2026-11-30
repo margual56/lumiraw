@@ -4,7 +4,7 @@
   import Slider from '$lib/components/Slider.svelte';
   import ColourOut from '$lib/components/ColourOut.svelte';
   import Section from '$lib/components/Section.svelte';
-  import { app, exportSpace, exportsCmyk, exportsHdr, setSpace } from '$lib/state.svelte.js';
+  import { app, exportSpace, exportsCmyk, exportsHdr, exportsP3, setSpace } from '$lib/state.svelte.js';
   import { MediaQuery } from 'svelte/reactivity';
   import { NAME } from '$lib/brand.js';
   import { t, n, localized } from '$lib/i18n.svelte.js';
@@ -31,7 +31,7 @@
   const cmyk = $derived(exportsCmyk());
   const hdr = $derived(exportsHdr());
   const formats = $derived((app.info?.formats ?? [])
-    .filter((f) => (f.id !== 'webp' || webp) && (!cmyk || f.cmyk) && (!hdr || f.hdr)));
+    .filter((f) => (f.id !== 'webp' || (webp && !exportsP3())) && (!cmyk || f.cmyk) && (!hdr || f.hdr)));
   // Whether this screen shows what HDR adds: it changes with the window's screen.
   const screen = new MediaQuery('(dynamic-range: high)');
   const chosen = $derived(formats.some((f) => f.id === format) ? format : formats[0]?.id);

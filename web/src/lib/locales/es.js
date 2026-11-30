@@ -274,7 +274,7 @@ export default {
   'hdr.in.jpeg': 'El JPEG lleva las dos versiones: cualquier visor muestra la foto normal, y uno HDR, las luces más brillantes.',
   'hdr.in.png16': 'PQ en BT.2020. Un visor sin HDR puede mostrarlo deslavado; el JPEG vale en todas partes.',
   'hdr.in.tiff': 'Luz lineal en coma flotante de 32 bits, para seguir editando. Pocos visores lo abren.',
-  'hdr.screen': 'Esta pantalla o navegador no indica HDR, así que aquí ves la foto normal.',
+  'hdr.screen': 'Esta pantalla o este navegador no muestra HDR, así que aquí ves la foto normal.',
   'hdr.enabled': 'HDR activado',
   'hdr.disabled': 'HDR desactivado',
   'hdr.enable': 'Activar HDR',

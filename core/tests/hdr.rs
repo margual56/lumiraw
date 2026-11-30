@@ -4,7 +4,9 @@
 mod common;
 use common::*;
 use lumiraw_core::decode::Meta;
+use lumiraw_core::develop::Development;
 use lumiraw_core::grade::Settings;
+use lumiraw_core::merge::{self, Frame, Options};
 use serde_json::json;
 
 const EDGE: Option<usize> = Some(600);
@@ -12,7 +14,7 @@ const EDGE: Option<usize> = Some(600);
 fn both(img: kit::Image, s: &Settings) -> (kit::Image, kit::Image) {
     let mut dev = development(img, Meta::default());
     let sdr = dev.render(s, EDGE, true, None).0;
-    (sdr, dev.render_hdr(s, EDGE, true, None).unwrap())
+    (sdr, dev.render_hdr(s, EDGE, true, None))
 }
 
 /// A grey scene with a ramp across its top, from grey to the sensor's ceiling.
@@ -102,8 +104,8 @@ fn the_export_matches_the_preview() {
         if y < 0.3 { [grey() * 2f32.powf(x * 5.0); 3] } else { [grey() * grain(i, 0.2); 3] }
     }), Meta::default());
     let s = Settings::default();
-    let preview = dev.render_hdr(&s, Some(1300), true, None).unwrap();
-    let full = kit::thumbnail(&dev.render_hdr(&s, None, true, None).unwrap(), 1300);
+    let preview = dev.render_hdr(&s, Some(1300), true, None);
+    let full = kit::thumbnail(&dev.render_hdr(&s, None, true, None), 1300);
     let apart = |x: f32, y: f32| {
         let (a, b) = (mean(&preview, x, y, x + 0.05, y + 0.1), mean(&full, x, y, x + 0.05, y + 0.1));
         (a[1] / b[1]).log2().abs()
@@ -118,16 +120,73 @@ fn developing_for_hdr_leaves_the_ordinary_picture_alone() {
     let mut dev = development(bright(), Meta::default());
     let s = Settings::default();
     let before = dev.render(&s, EDGE, true, None).0;
-    dev.render_hdr(&s, EDGE, true, None).unwrap();
+    dev.render_hdr(&s, EDGE, true, None);
     assert_eq!(before.d, dev.render(&s, EDGE, true, None).0.d);
 }
 
-/// A merged bracket is held under white on purpose, for now.
+/// A bracket four stops wide: a dark room, a window ramp only the darkest frame
+/// held, and a corner only the brightest one saw.
+fn merged() -> Development {
+    let light = |x: f32, y: f32, i: usize| {
+        if y < 0.06 { [grey() * 2f32.powf(1.0 + 6.0 * x); 3] }
+        else if y > 0.9 { [grey() * 2f32.powf(-3.5); 3] }
+        else { [grey() * grain(i, 0.2); 3] }
+    };
+    let frame = |stops: f32| Frame {
+        name: format!("{stops}"),
+        linear: scene(600, 200, |x, y, i| light(x, y, i).map(|v| (v * stops.exp2()).min(1.0))),
+        saturation: Vec::new(),
+        meta: Meta { iso: 100.0, aperture: 8.0, shutter_s: 0.01 * stops.exp2(),
+                     exposure_comp: stops, ..Meta::default() },
+        exif: Vec::new(),
+    };
+    let frames = [frame(-2.0), frame(0.0), frame(2.0)];
+    let (image, notes) = merge::merge(&frames, Options::default()).unwrap();
+    Development::from_frame("merged", image, merge::merged_meta(&frames, &notes), Vec::new(), None)
+}
+
+/// What the darkest frame held keeps its gradation past white and under the
+/// peak, what the brightest saw is not black, and the middle is the ordinary
+/// picture's.
 #[test]
-fn a_merged_bracket_is_not_offered() {
-    let meta = Meta { bracket_stops: 4.0, ..Meta::default() };
-    let mut merged = development(bright(), meta);
-    assert!(!merged.can_hdr());
-    assert!(merged.render_hdr(&Settings::default(), EDGE, true, None).is_err());
-    assert!(development(bright(), Meta::default()).can_hdr());
+fn a_merged_bracket_keeps_its_light_past_white() {
+    let mut dev = merged();
+    let s = Settings::default();
+    let sdr = dev.render(&s, EDGE, true, None).0;
+    let hdr = dev.render_hdr(&s, EDGE, true, None);
+    let row = &hdr.px()[hdr.w * 5..][..hdr.w];
+    keeps_order(row, 0.01).unwrap();
+    let (first, last) = (kit::luminance_px(&row[150]), kit::luminance_px(&row[590]));
+    let spread = |r: &[[f32; 3]]| (kit::luminance_px(&r[590]) / kit::luminance_px(&r[150])).log2();
+    let ordinary = spread(&sdr.px()[sdr.w * 5..][..sdr.w]);
+    let before = kit::luminance_px(&sdr.px()[sdr.w * 5 + 590]);
+    assert!(last > before * 1.2, "the ramp went from {first} to {last}, {before} in the ordinary one");
+    assert!(spread(row) > ordinary + 0.2, "{} stops against {ordinary}", spread(row));
+    assert!(row.iter().all(|p| brightest(p) < kit::HDR_PEAK * 0.99), "a held highlight clipped");
+    let shadow = mean(&hdr, 0.2, 0.93, 0.8, 0.98);
+    assert!(code(kit::luminance_px(&shadow)) >= 8.0, "the shadow went black: {shadow:?}");
+    let (a, b) = (mean(&sdr, 0.2, 0.5, 0.8, 0.7), mean(&hdr, 0.2, 0.5, 0.8, 0.7));
+    assert!((a[1] / b[1]).log2().abs() < 0.05, "{a:?} became {b:?}");
+}
+
+/// A bright colour goes on getting brighter through white as it did below it:
+/// nothing the ordinary picture does to stay under its own white stalls it.
+#[test]
+fn a_bright_colour_does_not_stall_at_white() {
+    let colours = [[1.0; 3], [1.0, 0.45, 0.08], [0.15, 0.3, 1.0], [1.0, 0.1, 0.08], [0.2, 1.0, 0.15]];
+    let img = scene(600, 300, |x, y, i| match (y * 60.0) as usize {
+        k if k < 5 => colours[k].map(|c| c * grey() * 2f32.powf(x * 5.3)),
+        _ => [grey() * grain(i, 0.3); 3],
+    });
+    let (_, hdr) = both(img, &Settings::default());
+    for (k, colour) in colours.iter().enumerate() {
+        let row = &hdr.px()[(k * 5 + 2) * hdr.w..][..hdr.w];
+        // Stops gained over each tenth of the ramp, from a half of white up.
+        let y = |x: usize| kit::luminance_px(&row[x]).log2();
+        let start = row.iter().position(|p| brightest(p) > 0.5).unwrap();
+        let gains: Vec<f32> = (start..hdr.w - 60).step_by(30).map(|x| y(x + 60) - y(x)).collect();
+        let most = gains.iter().cloned().fold(0.0, f32::max);
+        let least = gains.iter().cloned().fold(9.0, f32::min);
+        assert!(least > 0.35 * most, "{colour:?} stalls: {gains:?}");
+    }
 }

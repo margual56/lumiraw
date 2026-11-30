@@ -2,7 +2,9 @@
 //! every stage decided.
 //!
 //!     probe <raw> [out.png] [long_edge] [settings.json]
-use lumiraw_core::{develop::Development, grade::Settings, lensdb::Database, output};
+//!
+//! Several raws joined with `+` are merged as a bracket first.
+use lumiraw_core::{develop::Development, grade::Settings, lensdb::Database, merge, output};
 use std::time::Instant;
 
 fn main() {
@@ -28,9 +30,20 @@ fn main() {
         None => println!("database: MISSING (no lens correction)"),
     }
 
-    let bytes = std::fs::read(&path).expect("read");
     let t0 = Instant::now();
-    let mut dev = Development::open(&path, &bytes, db.as_ref()).expect("open");
+    let read = |path: &str| std::fs::read(path).expect("read");
+    let mut dev = if path.contains('+') {
+        let frames: Vec<_> = path.split('+')
+            .map(|p| merge::Frame::open(p, &read(p)).expect("open")).collect();
+        let (image, notes) = merge::merge(&frames, merge::Options::default()).expect("merge");
+        println!("merged: stops {:?} shifts {:?} ghosted {:.4} uncovered {:.5} findings {:?}",
+                 notes.stops, notes.shifts, notes.ghosted, notes.uncovered, notes.findings);
+        let exif = frames[notes.reference].exif.clone();
+        Development::from_frame("merged", image, merge::merged_meta(&frames, &notes), exif,
+                                db.as_ref())
+    } else {
+        Development::open(&path, &read(&path), db.as_ref()).expect("open")
+    };
     println!("decode {:.2}s -> {}x{}", t0.elapsed().as_secs_f32(), dev.width(), dev.height());
     println!("describe {}", dev.describe());
     println!("lens match: {:?}", dev.lens_match.as_ref().map(|m| m.lens.clone()));
@@ -52,7 +65,7 @@ fn main() {
         .find(|f| f.hdr && out_path.ends_with(&format!(".hdr.{}", f.ext)));
     let png = match wide {
         Some(f) => {
-            let hdr = dev.render_hdr(&settings, long_edge, true, None).expect("hdr");
+            let hdr = dev.render_hdr(&settings, long_edge, true, None);
             println!("hdr {:.2}s", t2.elapsed().as_secs_f32());
             let base = lumiraw_core::hdr::base8(img);
             lumiraw_core::hdr::save(hdr, Some(&base), f.id, 92, &dev.exif, None).expect("encode")

@@ -276,6 +276,10 @@ export default {
   'hdr.in.png16': 'PQ in BT.2020. A viewer without HDR may show it washed out; JPEG is safe everywhere.',
   'hdr.in.tiff': 'Linear light in 32-bit floats, for editing further. Few viewers open it.',
   'hdr.screen': 'This screen or browser does not report HDR, so the picture here looks as it would without it.',
+  'hdr.enabled': 'HDR enabled',
+  'hdr.disabled': 'HDR disabled',
+  'hdr.enable': 'Enable HDR',
+  'hdr.disable': 'Disable HDR',
   'hdr.proofed': 'The soft proof shows the ordinary picture: print has no HDR.',
   'error.bad_profile': 'That profile could not be used. {message}',
 
@@ -554,6 +558,7 @@ export default {
   'merge.running': 'Merging…',
   'merge.result': 'Merged',
   'merge.resultBody': '{frames} frames, {range} stops of range, developed from {reference}.',
+  'merge.hdr': 'Shown and saved in HDR. You can turn it off with the button at the bottom.',
   'merge.shifts': 'Alignment moved the frames by up to {pixels} px.',
   'merge.noShifts': 'The frames were already lined up.',
   'merge.ghosted': '{percent} of the picture was taken from the reference frame alone, where something had moved.',

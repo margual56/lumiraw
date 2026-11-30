@@ -134,8 +134,7 @@ impl Photo {
     /// Size, camera, lens, capture profile and notes, and the export formats,
     /// as the interface shows them.
     pub fn describe(&self) -> Value {
-        kit::with(crate::with_formats(self.dev.describe()),
-                  serde_json::json!({"can_hdr": self.dev.can_hdr()}))
+        crate::with_formats(self.dev.describe())
     }
 
     /// Develop with these settings, cropped to the framing.
@@ -168,12 +167,16 @@ impl Photo {
         self.dev.release_region();
     }
 
-    /// Develop for an HDR screen, as a preview: a JPEG with a gain map.
+    /// Develop for an HDR screen, as a preview: a JPEG with a gain map, and what
+    /// `develop` says of the ordinary picture in it.
     pub fn preview_hdr(&mut self, edit: &Edit, size: Size, progress: Progress)
-                       -> Result<Vec<u8>, String> {
+                       -> Result<(Vec<u8>, Report, Value), String> {
         let export = Export { quality: 90, long_edge: size.edge(), space: ColourSpace::Hdr,
                               ..Export::new("jpeg") };
-        self.export_hdr(edit, &export, None, progress).map(|(bytes, ..)| bytes)
+        let (bytes, _, _, report) = self.export_hdr(edit, &export, None, progress)?;
+        let report = report.unwrap_or_default();
+        let toggles = self.dev.toggles(edit, &report);
+        Ok((bytes, report, toggles))
     }
 
     /// The same photograph with every automatic correction switched off (the
@@ -193,7 +196,7 @@ impl Photo {
                 output::check_space(&export.format, output::Space::Cmyk(p, intent))
             })?,
             ColourSpace::Hdr => {
-                let (bytes, width, height) = self.export_hdr(edit, export, modified, progress)?;
+                let (bytes, width, height, _) = self.export_hdr(edit, export, modified, progress)?;
                 return Ok(Exported { width, height, encoded: file(&export.format, bytes),
                                      captured: self.captured() });
             }
@@ -237,11 +240,12 @@ impl Photo {
         Ok(Exported { width, height, encoded, captured })
     }
 
-    /// `export`, for an HDR screen: the file, and the picture's size.
+    /// `export`, for an HDR screen: the file, the picture's size, and the report
+    /// of the ordinary picture where the file has one.
     fn export_hdr(&mut self, edit: &Edit, export: &Export, modified: Option<&str>,
-                  mut progress: Progress) -> Result<(Vec<u8>, usize, usize), String> {
+                  mut progress: Progress)
+                  -> Result<(Vec<u8>, usize, usize, Option<Report>), String> {
         hdr::check(&export.format)?;
-        self.dev.check_hdr()?;
         let mut part = |from: f32, to: f32, f: f32, code: &str| {
             if let Some(cb) = progress.as_mut() {
                 cb(from + (to - from) * f, code);
@@ -251,20 +255,21 @@ impl Photo {
         // in floating point are more than a large sensor leaves room for.
         let jpeg = export.format == "jpeg";
         let half = if jpeg { 0.42 } else { 0.0 };
-        let base = jpeg.then(|| {
+        let (base, report) = jpeg.then(|| {
             let mut cb = |f: f32, code: &str| part(0.0, half, f, code);
-            hdr::base8(self.dev.render(edit, export.long_edge, true, Some(&mut cb)).0)
-        });
+            let (image, report) = self.dev.render(edit, export.long_edge, true, Some(&mut cb));
+            (hdr::base8(image), report)
+        }).unzip();
         let image = {
             let mut cb = |f: f32, code: &str| part(half, 0.84, f, code);
-            self.dev.render_hdr(edit, export.long_edge, true, Some(&mut cb))?
+            self.dev.render_hdr(edit, export.long_edge, true, Some(&mut cb))
         };
         let (w, h) = (image.w, image.h);
         part(0.85, 1.0, 0.0, "encoding");
         let bytes = hdr::save(image, base.as_deref(), &export.format,
                               export.quality.clamp(1, 100), &self.dev.exif, modified)?;
         part(0.85, 1.0, 1.0, "done");
-        Ok((bytes, w, h))
+        Ok((bytes, w, h, report))
     }
 
     /// When the photograph was taken, so that a bundle can date each member

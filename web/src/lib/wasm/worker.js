@@ -312,7 +312,11 @@ async function renderHdr({ settings, size }) {
   const rc = settingsPointer(settings, (sp, sl) => wasm.ar_render_hdr(sp, sl, size ?? 1300));
   const info = readJson();
   if (rc !== 0) fail(info);
-  return { image: new Blob([encodedBytes()], { type: info.mime }) };
+  return {
+    image: new Blob([encodedBytes()], { type: info.mime }),
+    toggles: info.toggles ?? [],
+    report: info.report ?? {},
+  };
 }
 
 /** A piece of the picture at full size, for the 100 % view. */

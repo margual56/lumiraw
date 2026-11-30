@@ -135,7 +135,7 @@ export async function setDeepDenoise(on) {
     app.frame = { key: null, image: '', angle: 0 };
     app.wipe = { key: null, before: '', after: '' };
     app.ungraded = { key: null, image: '' };
-    app.output = { key: null, image: '', hdr: false };
+    app.output = { key: null, image: '' };
   } catch (err) {
     app.message = errorText(err);
   } finally {

@@ -68,8 +68,9 @@ pub fn decode_with(bytes: &[u8], denoiser: Option<Denoiser>) -> Result<Decoded, 
 }
 
 /// `decode`, keeping how near every pixel came to clipping (`Decoded::saturation`).
-pub fn decode_with_saturation(bytes: &[u8]) -> Result<Decoded, DecodeError> {
-    decode_inner(bytes, None, true)
+pub fn decode_with_saturation(bytes: &[u8], denoiser: Option<Denoiser>)
+                              -> Result<Decoded, DecodeError> {
+    decode_inner(bytes, denoiser, true)
 }
 
 fn decode_inner(bytes: &[u8], denoiser: Option<Denoiser>, keep_saturation: bool)

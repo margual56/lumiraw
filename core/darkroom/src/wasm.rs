@@ -323,8 +323,9 @@ pub extern "C" fn ar_render_hdr(settings_ptr: *const u8, settings_len: usize, lo
         photo.preview_hdr(&edit, size_of(long_edge), Some(&mut cb))
     });
     match out {
-        Some(Ok(bytes)) => {
-            set_json(json!({"bytes": bytes.len(), "mime": "image/jpeg"}));
+        Some(Ok((bytes, report, toggles))) => {
+            set_json(json!({"bytes": bytes.len(), "mime": "image/jpeg",
+                            "report": report.to_json(), "toggles": toggles}));
             BYTES.with(|b| *b.borrow_mut() = bytes);
             0
         }

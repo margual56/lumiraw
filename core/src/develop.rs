@@ -49,6 +49,9 @@ pub struct Development {
     /// Whether deep noise reduction was asked for when the file was opened,
     /// and what it measured if it could run.
     deep_denoise: Option<Option<crate::denoise::Noise>>,
+    /// How near every pixel of a single raw came to clipping on the sensor
+    /// (`Decoded::saturation`); empty for a merge or a stack.
+    saturation: Vec<u8>,
 }
 
 /// A preview developed up to `finish`, and everything that went into it.
@@ -116,8 +119,9 @@ impl Development {
     pub fn open_with(filename: &str, bytes: &[u8], db: Option<&Database>,
                      denoiser: Option<decode::Denoiser>) -> Result<Development, decode::DecodeError> {
         let asked = denoiser.is_some();
-        let d = decode::decode_with(bytes, denoiser)?;
+        let d = decode::decode_with_saturation(bytes, denoiser)?;
         let mut dev = Self::from_frame(filename, d.img, d.meta, decode::collect_exif(bytes), db);
+        dev.saturation = d.saturation;
         dev.deep_denoise = asked.then_some(d.denoised);
         // The ISO no longer says how noisy the frame is. Only the noise
         // measured on the cleaned frame decides from here, or the usual noise
@@ -172,6 +176,7 @@ impl Development {
             graded: None,
             masks: None,
             deep_denoise: None,
+            saturation: Vec::new(),
         }
     }
 
@@ -299,6 +304,34 @@ impl Development {
         (src, infos, eff, marks)
     }
 
+    /// What the sensor of a single raw clipped, for an HDR picture of it: put
+    /// through the lens and the framing as `corrected` puts `src`, at no more
+    /// than half the size, which is plenty for a mask and a quarter of the work.
+    /// None where nothing clipped.
+    fn clip_marks(&self, s: &Settings, long_edge: Option<usize>, crop: bool, src: &Image)
+                  -> Option<grade::Vouched> {
+        let (fw, fh) = (self.linear.w, self.linear.h);
+        if !self.saturation.iter().any(|v| *v as f32 / 255.0 > grade::CLIPPED_FROM) {
+            return None;
+        }
+        let edge = self.working_edge(s, long_edge, crop).unwrap_or(usize::MAX).min(fw.max(fh) / 2);
+        let scale = edge as f64 / fw.max(fh) as f64;
+        let size = |v: usize| ((v as f64 * scale).round() as usize).max(1);
+        let (w, h) = (size(fw), size(fh));
+        let full = crate::merge::fullest(&self.saturation, (fw, fh), (w, h));
+        let mut marks = grade::Vouched::clipped(&full, w, h);
+        if let Some(m) = &self.lens_for(s) {
+            if s.on("lens_distortion") || s.on("lens_tca") {
+                marks = lensdb::apply_geometry(&marks, m, s.on("lens_distortion"),
+                                               s.on("lens_tca")).0;
+            }
+        }
+        if !s.framing.is_identity() {
+            marks = geometry::apply(&marks, &s.framing, crop);
+        }
+        Some(grade::Vouched::from_clip(&kit::resize_plane(&marks.plane(2), src.w, src.h)))
+    }
+
     /// Develop the picture.
     pub fn render(&mut self, settings: &Settings,
                   long_edge: Option<usize>, crop: bool,
@@ -354,19 +387,11 @@ impl Development {
         (finish(rgb, settings, window, Range::Sdr, &mut report), report)
     }
 
-    /// Whether the picture can be developed for an HDR screen. A merged
-    /// bracket is not yet: its development is held under white on purpose
-    /// (`grade::Vouched`).
-    pub fn can_hdr(&self) -> bool {
-        self.profile.bracket_stops <= 0.0
-    }
-
     /// Develop the picture for an HDR screen (`kit::Range::Hdr`): what `render`
     /// develops, up to about white, and past it the light `render` has to
-    /// squeeze under it. Refused when it cannot be (`can_hdr`).
+    /// squeeze under it.
     pub fn render_hdr(&mut self, settings: &Settings, long_edge: Option<usize>, crop: bool,
-                      progress: Option<&mut dyn FnMut(f32, &str)>) -> Result<Image, String> {
-        self.check_hdr()?;
+                      progress: Option<&mut dyn FnMut(f32, &str)>) -> Image {
         if long_edge.is_none() {
             self.release_region();
         }
@@ -380,14 +405,7 @@ impl Development {
         let (rgb, ..) = self.grade_frame(settings, long_edge, crop, Range::Hdr, Some(decided),
                                          &masks, progress, &mut report);
         let window = Window::whole(&rgb);
-        Ok(finish(rgb, settings, window, Range::Hdr, &mut report))
-    }
-
-    /// `can_hdr`, as an error.
-    pub fn check_hdr(&self) -> Result<(), String> {
-        if self.can_hdr() { Ok(()) } else {
-            Err("this picture cannot be developed for HDR".into())
-        }
+        finish(rgb, settings, window, Range::Hdr, &mut report)
     }
 
     /// Everything before `finish`: the frame corrected, framed and graded, with
@@ -401,6 +419,9 @@ impl Development {
         // `corrected` and geometry::stats_view.
         let (src, lens_info, stats_rect, marks) =
             self.corrected(settings, long_edge, crop, &mut progress);
+        let marks = marks.or_else(|| {
+            (range == Range::Hdr).then(|| self.clip_marks(settings, long_edge, crop, &src))?
+        });
         self.report_lens(settings, &lens_info, report);
 
         // Of the whole frame, not of what the framing kept of it.

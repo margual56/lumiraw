@@ -3,6 +3,7 @@
   import { GRIP, MIN, cursor, drawn, grip, moved, resized, same } from '$lib/crop.js';
   import Zoom from './Zoom.svelte';
   import Histogram from './Histogram.svelte';
+  import HdrTag from './HdrTag.svelte';
   import { analyse, clipMask } from '$lib/histogram.js';
   import { app, viewKey, proofParam } from '$lib/state.svelte.js';
   import { t } from '$lib/i18n.svelte.js';
@@ -48,10 +49,6 @@
       fetching = false;
     }
   }
-
-  // The picture on screen is an HDR one: told by the picture, not by the
-  // setting, which changes before the picture does.
-  const isHdr = $derived(!!src && src === app.output.image && app.output.hdr);
 
   // The picture's own pixels at its own size, read once per picture, for the
   // histogram and the clipping overlay.
@@ -329,8 +326,8 @@
   {#if app.colour.proof && src && !zoomed}
     <span class="tag proof-tag">{t('colour.proofTag', { name: app.colour.profile?.name ?? '' })}</span>
   {/if}
-  {#if isHdr && !zoomed && !(holding && before)}
-    <span class="tag hdr-tag">{t('hdr.label')}</span>
+  {#if comparable && !zoomed && !(holding && before)}
+    <HdrTag />
   {/if}
   {#if children && placement.width && !zoomed}
     {@render children(placement)}
@@ -404,11 +401,6 @@
   .proof-tag {
     left: 12px; max-width: calc(100% - 140px); border: 1px solid var(--color-accent);
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  /* Under the 100 % button, clear of the histogram on a narrow screen. */
-  .hdr-tag {
-    bottom: auto; top: 46px; right: 10px; padding: 2px 8px; font-weight: 600;
-    letter-spacing: .04em; border: 1px solid var(--color-accent);
   }
   .hold { touch-action: none; user-select: none; }
   .zoom-toggle {

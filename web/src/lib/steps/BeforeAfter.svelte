@@ -9,7 +9,7 @@
 </script>
 
 <div class="stage">
-  <Compare before={app.wipe.before} after={app.wipe.after} busy={app.busy} />
+  <Compare before={app.wipe.before} after={app.wipe.after} hdr busy={app.busy} />
   <aside>
     <h2>{t('compare.title')}<GuideLink /></h2>
     <p class="lede">{@html t('compare.lede')}</p>

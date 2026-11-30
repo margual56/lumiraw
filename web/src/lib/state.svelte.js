@@ -115,10 +115,11 @@ export const app = $state({
   looks: [],                 // the named grades, read out of the wasm once
   curve: null,               // { rgb, r, g, b } baked tables, for the plot
   lut: null,                 // the loaded .cube, if any: { size, title, id, bytes, name }
-  // Colour out. `space` is what the download is written in (srgb, hdr or cmyk); the printer's
+  // Colour out. `space` is what the download is written in (srgb, hdr or cmyk),
+  // `mergeSpace` what a merged bracket is; the printer's
   // profile (`profile`, as the module describes it, Coated FOGRA39 until one
   // is loaded) is what CMYK is written through and what `proof` previews.
-  colour: { space: 'srgb', intent: 'perceptual', proof: false, profile: null },
+  colour: { space: 'srgb', mergeSpace: 'hdr', intent: 'perceptual', proof: false, profile: null },
 
   // What is happening right now, for the progress bar.
   busy: false,
@@ -137,7 +138,7 @@ export const app = $state({
   preview: { key: null, image: '' },    // the cropped picture
   wipe: { key: null, before: '', after: '' },
   ungraded: { key: null, image: '' },   // grade step's "before": everything but the grade
-  output: { key: null, image: '', hdr: false },     // download step, fully graded
+  output: { key: null, image: '' },     // download step, fully graded
   // The piece of the picture the 100 % view is showing, at full resolution,
   // while that view is open.
   full: { key: null, bitmap: null, x: 0, y: 0, width: 0, height: 0, fullWidth: 0, fullHeight: 0 },
@@ -196,27 +197,33 @@ export const proofParam = () => proof;
 const proofTag = $derived(proof ? `|proof:${proof}:${app.colour.profile?.id ?? ''}` : '');
 const view = $derived(key + proofTag);
 export const viewKey = () => view;
-/** The view key for settings other than the current ones. */
-export const viewKeyOf = (settings) => keyOf(settings) + proofTag;
 
 // What a download is written in, as the module takes it. The choice stays as
 // it was made; an RGB printer's profile only means it cannot be CMYK now.
 const cmykOk = $derived(!app.colour.profile || app.colour.profile.kind === 'cmyk');
 export const canCmyk = () => cmykOk;
-// A merged bracket cannot be developed for HDR yet, and the module says so.
-const hdrOk = $derived(!!app.info?.can_hdr);
-export const canHdr = () => hdrOk;
+// A merged bracket is shot for its range, so it is written in HDR unless the
+// photographer says otherwise; that choice is kept apart from the one for
+// single photographs.
+const spaceFor = $derived(app.info?.merge ? 'mergeSpace' : 'space');
+export const setSpace = (space) => { app.colour[spaceFor] = space; };
 const space = $derived.by(() => {
-  if (cmykOk && app.colour.space === 'cmyk') return `cmyk:${app.colour.intent}`;
-  return hdrOk && app.colour.space === 'hdr' ? 'hdr' : 'srgb';
+  const chosen = app.colour[spaceFor];
+  if (cmykOk && chosen === 'cmyk') return `cmyk:${app.colour.intent}`;
+  return chosen === 'hdr' ? 'hdr' : 'srgb';
 });
 export const exportSpace = () => space;
 export const exportsHdr = () => space === 'hdr';
-// The download step previews in HDR what it will write in HDR, but for a proof:
-// print has no HDR. A key of its own, since no other step shows it.
+// What will be written in HDR is previewed in HDR, but for a proof: print has no
+// HDR. The steps that show it key their pictures on it; framing does not.
 const hdrPreview = $derived(space === 'hdr' && !proof);
 export const previewsHdr = () => hdrPreview;
-export const outputKey = () => (hdrPreview ? `${view}|hdr` : view);
+const hdrTag = $derived(hdrPreview ? '|hdr' : '');
+export const shownKey = () => view + hdrTag;
+/** The same for settings other than the current ones. */
+export const shownKeyOf = (settings) => keyOf(settings) + proofTag + hdrTag;
+/** Whether a merge made now will be written in HDR. */
+export const mergesHdr = () => app.colour.mergeSpace === 'hdr';
 export const exportsCmyk = () => space.startsWith('cmyk');
 
 /** Whether a settings key is for settings nobody has touched. */
@@ -247,7 +254,7 @@ export function resetForNewPhoto() {
   app.preview = { key: null, image: '' };
   app.wipe = { key: null, before: '', after: '' };
   app.ungraded = { key: null, image: '' };
-  app.output = { key: null, image: '', hdr: false };
+  app.output = { key: null, image: '' };
   app.full.bitmap?.close();
   app.full = { key: null, bitmap: null, x: 0, y: 0, width: 0, height: 0,
                fullWidth: 0, fullHeight: 0 };

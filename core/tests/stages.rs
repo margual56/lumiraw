@@ -26,7 +26,8 @@ fn exposure(img: &mut Image) -> f32 {
 fn tone_map(img: &mut Image) {
     let (thumb, long) = (kit::thumbnail(img, 1024), img.w.max(img.h));
     grade::apply_local_tone_map(img, &thumb, &Settings::default(), &Preset::default(), long,
-                                &mut Decisions::default(), false, None, &mut Report::new());
+                                &mut Decisions::default(), false, None, kit::Range::Sdr,
+                                &mut Report::new());
 }
 
 fn perceptual(img: &Image) -> Image {
@@ -46,7 +47,7 @@ fn perceptual_with(img: &Image, s: &Settings) -> Image {
     let (noise, sharpen_sigma, focus_sigma, render_scale) = (0.1, 1.0, 0.0, 1.0);
     grade::apply_perceptual(img, s, &Preset::default(), noise, sharpen_sigma, focus_sigma,
                             render_scale, img.w.max(img.h), &mut Decisions::default(), false,
-                            &mut Report::new(), None)
+                            &mut Report::new(), None, kit::Range::Sdr)
 }
 
 /// Scene light brought to display levels, where middle grey sits at the

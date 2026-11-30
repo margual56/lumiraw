@@ -183,6 +183,13 @@ fn reach(l: f32) -> f32 {
 /// The wheels, on a display-linear picture. `protect` is, per pixel's hue and
 /// chroma, how much of the push to hold back (skin, see `grade::Skin`).
 pub fn apply(img: &Image, w: &Wheels, protect: impl Fn(f32, f32) -> f32) -> Image {
+    apply_in(img, w, kit::Range::Sdr, protect)
+}
+
+/// `apply`, for a picture in `range`. Past white the wheels push a colour as
+/// they push white, and leave its lightness alone.
+pub fn apply_in(img: &Image, w: &Wheels, range: kit::Range, protect: impl Fn(f32, f32) -> f32)
+                -> Image {
     if w.is_identity() {
         return img.clone();
     }
@@ -211,7 +218,7 @@ pub fn apply(img: &Image, w: &Wheels, protect: impl Fn(f32, f32) -> f32) -> Imag
         pa.d[i] = a + da * k;
         pb.d[i] = b + db * k;
     }
-    kit::to_gamut(&l, &pa, &pb)
+    kit::to_gamut_in(range, &l, &pa, &pb)
 }
 
 /// What a picture looks like zone by zone, with the zones split the default

@@ -3,7 +3,7 @@
 use crate::{Edit, Image, Progress, Report};
 use lumiraw_core::develop::Development;
 use lumiraw_core::geometry::Rect;
-use lumiraw_core::output;
+use lumiraw_core::{hdr, output};
 use serde_json::Value;
 
 /// How big a development should be.
@@ -43,15 +43,18 @@ pub enum ColourSpace {
     Srgb,
     /// Through the printer's profile (see `colour`), with this intent.
     Cmyk(crate::Intent),
+    /// For an HDR screen (JPEG, 16-bit PNG and TIFF only).
+    Hdr,
 }
 
 impl ColourSpace {
-    /// `srgb`, or `cmyk:` and an intent (`cmyk:relative`); CMYK without an
+    /// `srgb`, `hdr`, or `cmyk:` and an intent (`cmyk:relative`); CMYK without an
     /// intent is perceptual, and anything else is sRGB.
     pub fn from_code(code: &str) -> ColourSpace {
         match code.split_once(':').map_or((code, ""), |(s, i)| (s, i)) {
             ("cmyk", intent) => ColourSpace::Cmyk(
                 crate::Intent::from_id(intent).unwrap_or(crate::Intent::Perceptual)),
+            ("hdr", _) => ColourSpace::Hdr,
             _ => ColourSpace::Srgb,
         }
     }
@@ -69,7 +72,7 @@ pub struct Export {
     /// The moment of the export (EXIF `YYYY:MM:DD HH:MM:SS+HH:MM`), for the
     /// file's own modified date. Passed in because wasm has no clock.
     pub modified: Option<String>,
-    /// sRGB, or CMYK for print (JPEG and TIFF only).
+    /// sRGB, CMYK for print (JPEG and TIFF only), or HDR.
     pub space: ColourSpace,
 }
 
@@ -86,11 +89,12 @@ pub enum Encoded {
     File { bytes: Vec<u8>, mime: &'static str, ext: &'static str },
     /// WebP, which the host encodes (there is no pure-Rust encoder worth
     /// carrying).
-    Canvas { exif: Vec<u8> },
+    Canvas { image: Image, exif: Vec<u8> },
 }
 
 pub struct Exported {
-    pub image: Image,
+    pub width: usize,
+    pub height: usize,
     pub encoded: Encoded,
     /// When the photograph was taken, as the file records it, for dating the
     /// entry if the export goes into a zip.
@@ -130,7 +134,8 @@ impl Photo {
     /// Size, camera, lens, capture profile and notes, and the export formats,
     /// as the interface shows them.
     pub fn describe(&self) -> Value {
-        crate::with_formats(self.dev.describe())
+        kit::with(crate::with_formats(self.dev.describe()),
+                  serde_json::json!({"can_hdr": self.dev.can_hdr()}))
     }
 
     /// Develop with these settings, cropped to the framing.
@@ -163,6 +168,14 @@ impl Photo {
         self.dev.release_region();
     }
 
+    /// Develop for an HDR screen, as a preview: a JPEG with a gain map.
+    pub fn preview_hdr(&mut self, edit: &Edit, size: Size, progress: Progress)
+                       -> Result<Vec<u8>, String> {
+        let export = Export { quality: 90, long_edge: size.edge(), space: ColourSpace::Hdr,
+                              ..Export::new("jpeg") };
+        self.export_hdr(edit, &export, None, progress).map(|(bytes, ..)| bytes)
+    }
+
     /// The same photograph with every automatic correction switched off (the
     /// photographer's own choices kept), for a before/after comparison.
     pub fn before(&mut self, edit: &Edit, size: Size) -> Image {
@@ -174,10 +187,16 @@ impl Photo {
                   -> Result<Exported, String> {
         let modified = export.modified.as_deref().filter(|s| !s.is_empty());
         // Refused before the development, not after it.
-        if let ColourSpace::Cmyk(intent) = export.space {
-            crate::colour::with_profile(|p| {
+        match export.space {
+            ColourSpace::Srgb => {}
+            ColourSpace::Cmyk(intent) => crate::colour::with_profile(|p| {
                 output::check_space(&export.format, output::Space::Cmyk(p, intent))
-            })?;
+            })?,
+            ColourSpace::Hdr => {
+                let (bytes, width, height) = self.export_hdr(edit, export, modified, progress)?;
+                return Ok(Exported { width, height, encoded: file(&export.format, bytes),
+                                     captured: self.captured() });
+            }
         }
         let image = {
             let mut scaled = progress.as_mut().map(|cb| {
@@ -190,25 +209,19 @@ impl Photo {
             };
             self.dev.render(edit, export.long_edge, true, inner).0
         };
+        let (width, height) = (image.w, image.h);
+        let captured = self.captured();
         let meta = &self.dev.exif;
-        // When the photograph was taken, so that a bundle can date each member
-        // by it rather than by the moment the zip was written.
-        let captured = meta.iter()
-            .find(|e| e.tag == lumiraw_core::exif::TAG_DATE_TIME_ORIGINAL)
-            .or_else(|| meta.iter().find(|e| e.tag == lumiraw_core::exif::TAG_DATE_TIME))
-            .and_then(|e| match &e.value {
-                lumiraw_core::exif::Value::Ascii(s) => Some(s.trim_end_matches('\0').to_string()),
-                _ => None,
-            });
         if let Some(cb) = progress.as_mut() {
             cb(0.85, "encoding");
         }
         let encoded = if export.format == "webp" {
-            Encoded::Canvas { exif: output::exif_block(&image, meta, modified) }
+            let exif = output::exif_block(width, height, meta, modified);
+            Encoded::Canvas { image, exif }
         } else {
             let (fmt, quality) = (&export.format, export.quality.clamp(1, 100));
             let bytes = match export.space {
-                ColourSpace::Srgb => {
+                ColourSpace::Srgb | ColourSpace::Hdr => {
                     output::save_in(&image, fmt, quality, meta, modified, output::Space::Srgb)?
                 }
                 ColourSpace::Cmyk(intent) => crate::colour::with_profile(|profile| {
@@ -216,13 +229,48 @@ impl Photo {
                     output::save_in(&image, fmt, quality, meta, modified, space)
                 })?,
             };
-            let spec = output::format_spec(&export.format);
-            Encoded::File { bytes, mime: spec.mime, ext: spec.ext }
+            file(&export.format, bytes)
         };
         if let Some(cb) = progress.as_mut() {
             cb(1.0, "done");
         }
-        Ok(Exported { image, encoded, captured })
+        Ok(Exported { width, height, encoded, captured })
+    }
+
+    /// `export`, for an HDR screen: the file, and the picture's size.
+    fn export_hdr(&mut self, edit: &Edit, export: &Export, modified: Option<&str>,
+                  mut progress: Progress) -> Result<(Vec<u8>, usize, usize), String> {
+        hdr::check(&export.format)?;
+        self.dev.check_hdr()?;
+        let mut part = |from: f32, to: f32, f: f32, code: &str| {
+            if let Some(cb) = progress.as_mut() {
+                cb(from + (to - from) * f, code);
+            }
+        };
+        // A JPEG's base picture first, and kept in 8 bits: two full-size frames
+        // in floating point are more than a large sensor leaves room for.
+        let jpeg = export.format == "jpeg";
+        let half = if jpeg { 0.42 } else { 0.0 };
+        let base = jpeg.then(|| {
+            let mut cb = |f: f32, code: &str| part(0.0, half, f, code);
+            hdr::base8(self.dev.render(edit, export.long_edge, true, Some(&mut cb)).0)
+        });
+        let image = {
+            let mut cb = |f: f32, code: &str| part(half, 0.84, f, code);
+            self.dev.render_hdr(edit, export.long_edge, true, Some(&mut cb))?
+        };
+        let (w, h) = (image.w, image.h);
+        part(0.85, 1.0, 0.0, "encoding");
+        let bytes = hdr::save(image, base.as_deref(), &export.format,
+                              export.quality.clamp(1, 100), &self.dev.exif, modified)?;
+        part(0.85, 1.0, 1.0, "done");
+        Ok((bytes, w, h))
+    }
+
+    /// When the photograph was taken, so that a bundle can date each member
+    /// by it rather than by the moment the zip was written.
+    fn captured(&self) -> Option<String> {
+        lumiraw_core::exif::captured_at(&self.dev.exif)
     }
 
     /// Wheels that bring this photograph's colour toward a reference, given as
@@ -266,4 +314,10 @@ impl Photo {
                              lenses: Option<&crate::Lenses>) -> Photo {
         Photo::new(Development::from_frame(name, image, meta, exif, lenses.map(|l| &l.0)))
     }
+}
+
+/// A finished file of this format.
+fn file(fmt: &str, bytes: Vec<u8>) -> Encoded {
+    let spec = output::format_spec(fmt);
+    Encoded::File { bytes, mime: spec.mime, ext: spec.ext }
 }

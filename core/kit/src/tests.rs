@@ -181,6 +181,40 @@ mod gamut_tests {
     use crate::*;
     use crate::color::gamut_fold;
 
+    /// A grade goes on past white without a step, keeps the light's own ratios
+    /// there, and leaves what is outside sRGB outside it.
+    #[test]
+    fn a_grade_past_white_is_white_s_own() {
+        let f = |v: [f32; 3]| v.map(|x| x * x * 0.9);
+        let (under, over) = (Range::Hdr.graded([0.999; 3], f)[0], Range::Hdr.graded([1.001; 3], f)[0]);
+        assert!((over - under).abs() < 0.005, "{under} then {over}");
+        assert_eq!(Range::Hdr.graded([2.0, 1.0, 0.0], f), [1.8, 0.45, 0.0]);
+        assert_eq!(Range::Hdr.graded([0.5, 0.2, -0.1], |v| v), [0.5, 0.2, -0.1]);
+    }
+
+    #[test]
+    fn pq_puts_light_where_the_standard_does() {
+        // BT.2408: reference white, 203 nits, is at 58 %; 1000 nits is at 75 %.
+        for (v, want) in [(1.0, 0.5807), (HDR_PEAK, 0.7518), (10_000.0 / HDR_WHITE_NITS, 1.0)] {
+            assert!((pq_encode_exact(v) - want).abs() < 1e-3, "{v}");
+        }
+        for i in 0..=100_000 {
+            let v = HDR_PEAK * (i as f32 / 100_000.0).powi(3);
+            let off = (pq_encode_scalar(v) - pq_encode_exact(v)).abs();
+            assert!(off < 1.0 / 65535.0, "{v}: {off}");
+        }
+    }
+
+    #[test]
+    fn the_wide_gamuts_keep_white_and_come_back() {
+        for m in [&SRGB_TO_P3, &SRGB_TO_BT2020, &P3_TO_SRGB] {
+            assert!(m.apply([1.0; 3]).iter().all(|v| (v - 1.0).abs() < 2e-6), "{m:?}");
+        }
+        let px = [0.7, 0.2, 0.05];
+        let back = P3_TO_SRGB.apply(SRGB_TO_P3.apply(px));
+        assert!((0..3).all(|c| (px[c] - back[c]).abs() < 1e-5), "{back:?}");
+    }
+
     /// Out-of-gamut colours lose chroma at constant lightness rather than
     /// being clipped per channel, which is what keeps gradients and hue.
     #[test]

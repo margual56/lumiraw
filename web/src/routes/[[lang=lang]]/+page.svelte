@@ -29,7 +29,7 @@
   import { remember, forget } from '$lib/memory.js';
   import { latest } from '$lib/latest.js';
   import {
-    app, settingsKey, viewKey, viewKeyOf, proofParam, isBlank, stepVisible, setStraight, ungraded, defaultSettings,
+    app, settingsKey, viewKey, viewKeyOf, proofParam, previewsHdr, outputKey, isBlank, stepVisible, setStraight, ungraded, defaultSettings,
     STEPS, UPLOAD, FRAME, REFOCUS, EXPOSURE, WB, VIBRANCE, LOCAL, COMPARE, LOOKS, DOWNLOAD,
   } from '$lib/state.svelte.js';
 
@@ -118,6 +118,7 @@
     const mine = ++token;
     // The proof the key was made with travels with each request.
     const proof = proofParam();
+    const hdr = previewsHdr();
     const done = (fn) => { if (mine === token) fn(); };
     app.busy = true;
     app.busyKey = LABELS[step] ?? 'busy.working';
@@ -160,10 +161,12 @@
           app.toggles = out.toggles;
         });
       } else if (step === DOWNLOAD && app.output.key !== key) {
-        const out = await api.render({ settings: app.settings, size: 1300, proof });
+        const out = hdr
+          ? await api.renderHdr({ settings: app.settings, size: 1300 })
+          : await api.render({ settings: app.settings, size: 1300, proof });
         done(() => {
-          app.output = { key, image: out.image };
-          app.toggles = out.toggles;
+          app.output = { key, image: out.image, hdr };
+          app.toggles = out.toggles ?? app.toggles;
         });
       }
     } catch (err) {
@@ -181,7 +184,7 @@
 
   $effect(() => {
     const step = app.step;
-    const key = viewKey();
+    const key = step === DOWNLOAD ? outputKey() : viewKey();
     if (!app.id) return;
     // Settled controls wait for a pause; a dragged one goes straight away.
     const timer = setTimeout(() => schedule(step, key), app.live ? 0 : 200);

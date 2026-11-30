@@ -172,6 +172,126 @@ pub fn oklab_to_rgb_px(lightness: f32, a: f32, b: f32) -> (f32, f32, f32) {
     )
 }
 
+/// Linear sRGB to linear Display P3, and back (both D65).
+pub const SRGB_TO_P3: Mat3 = crate::matrix::Matrix3([
+    [0.822_462, 0.177_538, 0.0],
+    [0.033_194, 0.966_806, 0.0],
+    [0.017_083, 0.072_397, 0.910_520],
+]);
+pub const P3_TO_SRGB: Mat3 = crate::matrix::Matrix3([
+    [1.224_940, -0.224_940, 0.0],
+    [-0.042_057, 1.042_057, 0.0],
+    [-0.019_638, -0.078_636, 1.098_274],
+]);
+/// Linear sRGB to linear BT.2020 (both D65).
+pub const SRGB_TO_BT2020: Mat3 = crate::matrix::Matrix3([
+    [0.627_404, 0.329_283, 0.043_313],
+    [0.069_097, 0.919_540, 0.011_362],
+    [0.016_391, 0.088_013, 0.895_595],
+]);
+
+/// What a picture is developed for. Either way it is display-linear in sRGB's
+/// primaries with 1 the white of an ordinary screen; an HDR picture goes past
+/// it, and a colour outside sRGB has a channel below zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Range {
+    /// An ordinary screen: 0 to 1, in sRGB.
+    #[default]
+    Sdr,
+    /// An HDR screen: 0 to `HDR_PEAK`, in Display P3.
+    Hdr,
+}
+
+/// The nits of SDR white in an HDR picture (BT.2408's reference white), and the
+/// brightest an HDR picture goes, 1000 nits, as a multiple of it.
+pub const HDR_WHITE_NITS: f32 = 203.0;
+pub const HDR_PEAK: f32 = 1000.0 / HDR_WHITE_NITS;
+
+impl Range {
+    /// The brightest a channel may be.
+    pub fn peak(self) -> f32 {
+        match self {
+            Range::Sdr => 1.0,
+            Range::Hdr => HDR_PEAK,
+        }
+    }
+
+    /// The Oklab lightness of that.
+    pub fn top_lightness(self) -> f32 {
+        match self {
+            Range::Sdr => 1.0,
+            Range::Hdr => HDR_PEAK.cbrt(),
+        }
+    }
+
+    /// A linear sRGB colour in the primaries the range is bounded in.
+    #[inline]
+    pub fn primaries(self, px: [f32; 3]) -> [f32; 3] {
+        match self {
+            Range::Sdr => px,
+            Range::Hdr => SRGB_TO_P3.apply(px),
+        }
+    }
+
+    /// Back from `primaries`.
+    #[inline]
+    pub fn to_srgb(self, px: [f32; 3]) -> [f32; 3] {
+        match self {
+            Range::Sdr => px,
+            Range::Hdr => P3_TO_SRGB.apply(px),
+        }
+    }
+
+    /// A grade that is only defined from black to white, `f`, on a colour of
+    /// the range, which in HDR may be past white, or outside sRGB (a channel
+    /// below zero). Past white the colour is graded as it would be at white,
+    /// brightest channel there, and given its light back, so a highlight keeps
+    /// the grade's colour and its own gradation; what is below zero is put back
+    /// as it was.
+    #[inline]
+    pub fn graded(self, px: [f32; 3], f: impl Fn([f32; 3]) -> [f32; 3]) -> [f32; 3] {
+        if self == Range::Sdr {
+            return f(px);
+        }
+        let s = px[0].max(px[1]).max(px[2]).max(1.0);
+        let graded = f(px.map(|v| v.max(0.0) / s));
+        [0, 1, 2].map(|c| graded[c] * s + px[c].min(0.0))
+    }
+
+    /// Whether a linear sRGB colour is inside the range, within `slack`.
+    #[inline]
+    pub fn holds(self, px: [f32; 3], slack: f32) -> bool {
+        let top = self.peak() * (1.0 + slack);
+        self.primaries(px).iter().all(|v| *v >= -slack && *v <= top)
+    }
+}
+
+/// A channel of light, 1 being SDR white, as SMPTE ST 2084 (PQ) encodes it,
+/// exactly: for building the table below and for checking it against.
+pub fn pq_encode_exact(v: f32) -> f32 {
+    pq_of_share((v.max(0.0) * HDR_WHITE_NITS / 10_000.0).min(1.0))
+}
+
+/// PQ of a share of its 10,000 nits.
+fn pq_of_share(share: f32) -> f32 {
+    const M1: f32 = 2610.0 / 16384.0;
+    const M2: f32 = 2523.0 / 4096.0 * 128.0;
+    const C1: f32 = 3424.0 / 4096.0;
+    const C2: f32 = 2413.0 / 4096.0 * 32.0;
+    const C3: f32 = 2392.0 / 4096.0 * 32.0;
+    let p = share.powf(M1);
+    ((C1 + C2 * p) / (1.0 + C3 * p)).powf(M2)
+}
+
+/// `pq_encode_exact`, from a table sampled at the fourth root of its input.
+#[inline]
+pub fn pq_encode_scalar(v: f32) -> f32 {
+    static TABLE: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| (0..=TRANSFER_STEPS + 1)
+        .map(|i| pq_of_share((i as f32 / TRANSFER_STEPS as f32).min(1.0).powi(4))).collect());
+    lerp_table(table, (v.max(0.0) * HDR_WHITE_NITS / 10_000.0).min(1.0).sqrt().sqrt())
+}
+
 /// The gamut knee, in the shape of ACES's reference gamut compression.
 pub const GAMUT_KNEE: f32 = 0.9;
 pub const GAMUT_LIMIT: f32 = 1.4;
@@ -193,13 +313,36 @@ pub(crate) fn gamut_fold(ratio: f32) -> f32 {
 /// Oklab -> linear sRGB, at constant lightness and hue, with the chroma brought
 /// inside what sRGB can show.
 pub fn to_gamut(lightness: &Plane, a: &Plane, b: &Plane) -> Image {
+    to_gamut_in(Range::Sdr, lightness, a, b)
+}
+
+/// `to_gamut`, inside what `range` can show.
+pub fn to_gamut_in(range: Range, lightness: &Plane, a: &Plane, b: &Plane) -> Image {
+    match range {
+        Range::Sdr => map_gamut(range, lightness, a, b, oklab_to_rgb_px, |px| px),
+        Range::Hdr => map_gamut(range, lightness, a, b, |l, a, b| {
+            let (r, g, bl) = oklab_to_rgb_px(l, a, b);
+            let [r, g, bl] = range.primaries([r, g, bl]);
+            (r, g, bl)
+        }, |px| range.to_srgb(px)),
+    }
+}
+
+/// `to_bounded` gives the primaries the range is bounded in; `to_srgb` takes them
+/// back to sRGB's.
+#[inline(always)]
+fn map_gamut(range: Range, lightness: &Plane, a: &Plane, b: &Plane,
+             to_bounded: impl Fn(f32, f32, f32) -> (f32, f32, f32),
+             to_srgb: impl Fn([f32; 3]) -> [f32; 3]) -> Image {
     let mut out = Image::new(lightness.w, lightness.h);
-    let fits = |r: f32, g: f32, bl: f32| r.min(g).min(bl) >= -0.001 && r.max(g).max(bl) <= 1.001;
+    let (peak, top_lightness) = (range.peak(), range.top_lightness());
+    let top = peak * 1.001;
+    let fits = |r: f32, g: f32, bl: f32| r.min(g).min(bl) >= -0.001 && r.max(g).max(bl) <= top;
     for i in 0..lightness.d.len() {
-        let l = lightness.d[i].clamp(0.0, 1.0);
+        let l = lightness.d[i].clamp(0.0, top_lightness);
         let (aa, bb) = (a.d[i], b.d[i]);
-        let (mut r, mut g, mut bl) = oklab_to_rgb_px(l, aa, bb);
-        // Chroma under 0.03 is inside sRGB at any lightness a picture has.
+        let (mut r, mut g, mut bl) = to_bounded(l, aa, bb);
+        // Chroma under 0.03 is inside the gamut at any lightness a picture has.
         let chroma = aa.hypot(bb);
         let inside = fits(r, g, bl);
         if chroma > 0.03 || !inside {
@@ -207,7 +350,7 @@ pub fn to_gamut(lightness: &Plane, a: &Plane, b: &Plane) -> Image {
             // the gamut, found by bisection: 1 is where the pixel is now.
             let mut hi = if inside { 1.0f32 / GAMUT_KNEE } else { 1.0 };
             if inside {
-                let (tr, tg, tb) = oklab_to_rgb_px(l, aa * hi, bb * hi);
+                let (tr, tg, tb) = to_bounded(l, aa * hi, bb * hi);
                 if fits(tr, tg, tb) {
                     // Nowhere near the edge.
                     hi = f32::INFINITY;
@@ -217,7 +360,7 @@ pub fn to_gamut(lightness: &Plane, a: &Plane, b: &Plane) -> Image {
                 let mut lo = if inside { 1.0f32 } else { 0.0 };
                 for _ in 0..12 {
                     let mid = 0.5 * (lo + hi);
-                    let (tr, tg, tb) = oklab_to_rgb_px(l, aa * mid, bb * mid);
+                    let (tr, tg, tb) = to_bounded(l, aa * mid, bb * mid);
                     if fits(tr, tg, tb) {
                         lo = mid;
                     } else {
@@ -231,14 +374,14 @@ pub fn to_gamut(lightness: &Plane, a: &Plane, b: &Plane) -> Image {
                     // `lo` is the last scale known to fit, so the knee can
                     // never land a pixel outside it.
                     let scale = (target * lo).min(lo);
-                    let (fr, fg, fb) = oklab_to_rgb_px(l, aa * scale, bb * scale);
+                    let (fr, fg, fb) = to_bounded(l, aa * scale, bb * scale);
                     r = fr;
                     g = fg;
                     bl = fb;
                 }
             }
         }
-        out.px_mut()[i] = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), bl.clamp(0.0, 1.0)];
+        out.px_mut()[i] = to_srgb([r.clamp(0.0, peak), g.clamp(0.0, peak), bl.clamp(0.0, peak)]);
     }
     out
 }

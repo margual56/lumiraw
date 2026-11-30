@@ -75,7 +75,7 @@ pub fn vignette_in(img: &mut Image, amount: f32, window: Window) {
 /// Luminance grain, strongest in the midtones as on real film. On a piece of
 /// a frame it lays down the grains the whole frame has there, and it keeps
 /// unit variance at any size, as the picture would look reduced to it.
-pub fn grain_in(img: &mut Image, amount: f32, window: Window) {
+pub fn grain_in(img: &mut Image, amount: f32, window: Window, range: kit::Range) {
     let a = amount.clamp(0.0, 1.0) * GRAIN_MAX;
     if a <= 0.0 {
         return;
@@ -106,9 +106,10 @@ pub fn grain_in(img: &mut Image, amount: f32, window: Window) {
                 n / (k.iter().map(|k| k * k).sum::<f32>()).sqrt()
             };
             let luma = kit::luminance_px(px);
-            let n = n * a * 4.0 * luma * (1.0 - luma);
+            // None from white up.
+            let n = n * a * 4.0 * luma * (1.0 - luma).max(0.0);
             for v in px.iter_mut() {
-                *v = (*v + n).clamp(0.0, 1.0);
+                *v = (*v + n).clamp(v.min(0.0), range.peak());
             }
         }
     }
@@ -160,7 +161,7 @@ mod tests {
     }
 
     fn grain(img: &mut Image, amount: f32) {
-        grain_in(img, amount, Window::whole(img));
+        grain_in(img, amount, Window::whole(img), kit::Range::Sdr);
     }
 
     /// Zero must leave every bit as it was.

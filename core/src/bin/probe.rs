@@ -47,8 +47,19 @@ fn main() {
     }));
 
     let t2 = Instant::now();
-    let png = output::save(&img, "png8", 92, &dev.exif, None).expect("encode");
+    // An output named .hdr.jpg, .hdr.png or .hdr.tif is developed for HDR.
+    let wide = output::FORMATS.iter()
+        .find(|f| f.hdr && out_path.ends_with(&format!(".hdr.{}", f.ext)));
+    let png = match wide {
+        Some(f) => {
+            let hdr = dev.render_hdr(&settings, long_edge, true, None).expect("hdr");
+            println!("hdr {:.2}s", t2.elapsed().as_secs_f32());
+            let base = lumiraw_core::hdr::base8(img);
+            lumiraw_core::hdr::save(hdr, Some(&base), f.id, 92, &dev.exif, None).expect("encode")
+        }
+        None => output::save(&img, "png8", 92, &dev.exif, None).expect("encode"),
+    };
     std::fs::write(&out_path, &png).expect("write");
-    println!("png {:.2}s, {} bytes -> {}", t2.elapsed().as_secs_f32(), png.len(), out_path);
+    println!("written {:.2}s, {} bytes -> {}", t2.elapsed().as_secs_f32(), png.len(), out_path);
     println!("total {:.2}s", t0.elapsed().as_secs_f32());
 }

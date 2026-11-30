@@ -3,7 +3,7 @@
 use crate::analyze;
 use crate::curve;
 use crate::geometry::{in_frame, stats_view_img, stats_view_plane, Framing, Rect};
-use kit::{Image, Lab, Plane, Report, round_to, with};
+use kit::{Image, Lab, Range, Plane, Report, round_to, with};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -617,7 +617,7 @@ fn apply_dehaze(img: &mut Image, thumb: &mut Image, s: &Settings, long_edge: usi
 /// Compress the scene's range on the low-frequency layer only.
 pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Preset,
                             long_edge: usize, d: &mut Decisions, frozen: bool,
-                            held: Option<&[u8]>, report: &mut Report) -> f32 {
+                            held: Option<&[u8]>, range: Range, report: &mut Report) -> f32 {
     let (mut factor, info) = if frozen {
         (d.tone.0, json!({}))
     } else {
@@ -715,7 +715,10 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
         } else {
             0.0
         };
-        let level = anchor + (base.d[i] - anchor) * factor + given_here;
+        let mut level = anchor + (base.d[i] - anchor) * factor + given_here;
+        if range == Range::Hdr {
+            level = relaxed(level, factor);
+        }
         let mut new_log = shoulder.map_or(level, |s| s.apply(level)) + detail * detail_boost;
         // What the dark frames held is rolled off under white here, detail
         // and all, rather than flattened there by the curve after: a street
@@ -762,6 +765,37 @@ const TONE_FLOOR: f32 = 0.45;
 /// highlights when it gives back what the highlight guard held back.
 const HELD_FLOOR: f32 = 0.65;
 
+/// The scene light, after exposure, that an ordinary screen and an HDR one
+/// show alike: about a white sheet of paper's. Below it the two pictures are
+/// the same; what is brighter than it is what HDR has room for.
+const HDR_KNEE: f32 = 0.5;
+
+/// A compressed level (log2), with the compression let go of above the knee:
+/// untouched at it, smooth through it, and a stop or two past it as far apart
+/// as the scene was.
+#[inline]
+fn relaxed(level: f32, factor: f32) -> f32 {
+    let x = level - HDR_KNEE.log2();
+    if x <= 0.0 { level } else { level + (1.0 / factor.max(0.1) - 1.0) * x * x / (x + 1.0) }
+}
+
+/// Above this share of the peak, the HDR curve rolls off toward it.
+const HDR_ROLL_OFF: f32 = 0.5;
+
+/// The filmic curve for an HDR screen: the same up to the knee, then straight
+/// on at the slope it has there, then rolled off toward the peak.
+#[inline]
+fn curve_hdr(x: f32) -> f32 {
+    if x <= HDR_KNEE {
+        return curve(x);
+    }
+    let knee = curve(HDR_KNEE);
+    let y = knee + filmic_log_slope(HDR_KNEE) * knee / HDR_KNEE * (x - HDR_KNEE);
+    let from = HDR_ROLL_OFF * kit::HDR_PEAK;
+    let room = kit::HDR_PEAK - from;
+    if y <= from { y } else { from + room * (y - from) / (room + y - from) }
+}
+
 /// The filmic curve, y = x (A x + B) / (C x² + D x + E).
 const FILMIC: [f32; 5] = [2.51, 0.03, 2.43, 0.59, 0.14];
 
@@ -770,6 +804,13 @@ fn curve(x: f32) -> f32 {
     let [a, b, c, d, e] = FILMIC;
     let x = x.max(0.0);
     ((x * (a * x + b)) / (x * (c * x + d) + e)).clamp(0.0, 1.0)
+}
+
+/// The curve's log-slope, d ln y / d ln x.
+#[inline]
+fn filmic_log_slope(x: f32) -> f32 {
+    let [a, b, c, d, e] = FILMIC;
+    1.0 + a * x / (a * x + b) - x * (2.0 * c * x + d) / (x * (c * x + d) + e)
 }
 
 /// How much a curve laid on each channel, as a camera lays its own, would
@@ -792,7 +833,7 @@ fn filmic_depth(px: [f32; 3]) -> f32 {
     // (top C - A) x² + (top D - B) x + top E = 0.
     let (qa, qb, qc) = (top * c - a, top * d - b, top * e);
     let x = (-qb - (qb * qb - 4.0 * qa * qc).max(0.0).sqrt()) / (2.0 * qa);
-    let gamma = 1.0 + a * x / (a * x + b) - x * (2.0 * c * x + d) / (x * (c * x + d) + e);
+    let gamma = filmic_log_slope(x);
     if gamma <= 1.0 {
         return 1.0;
     }
@@ -995,18 +1036,32 @@ impl HeldCeiling {
 
 /// Scene-linear -> display-linear with a filmic shoulder.
 pub fn filmic(img: &mut Image) {
+    filmic_in(img, Range::Sdr)
+}
+
+/// `filmic`, for a picture in `range`.
+pub fn filmic_in(img: &mut Image, range: Range) {
+    match range {
+        Range::Sdr => filmic_with(img, range, curve),
+        Range::Hdr => filmic_with(img, range, curve_hdr),
+    }
+}
+
+#[inline(always)]
+fn filmic_with(img: &mut Image, range: Range, tone: impl Fn(f32) -> f32) {
+    let peak = range.peak();
     for px in img.d.chunks_exact_mut(3) {
         // Scaled by the brightest channel, not by luminance: a saturated colour
         // has little luminance for its brightest channel, so a ratio taken from
         // luminance sends that channel past white, where it clips flat.
         let norm = px[0].max(px[1]).max(px[2]).max(EPS);
-        let ty = curve(norm);
-        let w = kit::smoothstep(0.55, 1.0, ty);
+        let ty = tone(norm);
+        let w = kit::smoothstep(0.55 * peak, peak, ty);
         let hue_preserving = [px[0] * (ty / norm), px[1] * (ty / norm), px[2] * (ty / norm)];
         let mut out = hue_preserving;
         if w > 0.0 {
             for c in 0..3 {
-                out[c] = hue_preserving[c] * (1.0 - w) + curve(px[c]) * w;
+                out[c] = hue_preserving[c] * (1.0 - w) + tone(px[c]) * w;
             }
             // Keep the per-channel curve's lightness and chroma (it bleaches
             // bright colours toward white) but the hue-preserving curve's hue.
@@ -1021,7 +1076,7 @@ pub fn filmic(img: &mut Image) {
                                                           b0 / c0 * chroma * k);
                     [r, g, bl]
                 };
-                let fits = |c: [f32; 3]| c.iter().all(|v| (-1e-4..=1.0 + 1e-4).contains(v));
+                let fits = |c: [f32; 3]| range.holds(c, 1e-4);
                 out = at(1.0);
                 // Turned back to the hue it should have, a colour near white
                 // can land outside the gamut: take its chroma down until it
@@ -1039,7 +1094,7 @@ pub fn filmic(img: &mut Image) {
         for c in 0..3 {
             // Nothing the curve makes is past white; below black stays loose,
             // for the gamut mapping at the end to deal with.
-            px[c] = out[c].clamp(-1.0, 1.0);
+            px[c] = out[c].clamp(-1.0, peak);
         }
     }
 }
@@ -1084,11 +1139,17 @@ fn zone_weights(l: f32) -> (f32, f32, f32) {
 /// Shift one lightness by the three zone sliders.
 #[inline]
 pub fn apply_zones(l: f32, shadows: f32, midtones: f32, highlights: f32) -> f32 {
+    apply_zones_to(l, shadows, midtones, highlights, 1.0)
+}
+
+/// `apply_zones`, up to the lightness `top`.
+#[inline]
+fn apply_zones_to(l: f32, shadows: f32, midtones: f32, highlights: f32, top: f32) -> f32 {
     if shadows == 0.0 && midtones == 0.0 && highlights == 0.0 {
         return l;
     }
     let (ws, wm, wh) = zone_weights(l);
-    (l + ZONE_RANGE * (shadows * ws + midtones * wm + highlights * wh)).clamp(0.0, 1.0)
+    (l + ZONE_RANGE * (shadows * ws + midtones * wm + highlights * wh)).clamp(0.0, top)
 }
 
 /// The part of a plane the estimators look at, at no more than 1024 pixels
@@ -1109,7 +1170,8 @@ fn denoise_skipped(on: bool, measured: f32) -> &'static str {
 pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharpen_sigma: f32,
                         focus_sigma: f32, render_scale: f32,
                         long_edge: usize, d: &mut Decisions, frozen: bool,
-                        report: &mut Report, stats_rect: Option<Rect>) -> Image {
+                        report: &mut Report, stats_rect: Option<Rect>, range: Range) -> Image {
+    let top_lightness = range.top_lightness();
     let n = img.w * img.h;
     let Lab { l: mut lightness, mut a, mut b } = Lab::from_rgb(img);
     for i in 0..n {
@@ -1155,7 +1217,7 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
     let mut light_new = Plane::new(img.w, img.h);
     if let Some((black, white)) = levels {
         for i in 0..n {
-            light_new.d[i] = analyze::levels(lightness.d[i], black, white);
+            light_new.d[i] = analyze::levels(lightness.d[i], black, white, top_lightness);
         }
     } else {
         light_new.d.copy_from_slice(&lightness.d);
@@ -1181,6 +1243,10 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
             .map(|i| s_curve((i as f32 / CURVE_STEPS as f32).min(1.0), amount, pivot))
             .collect();
         for (v, px) in light_new.d.iter_mut().zip(img.px()) {
+            // The bend is gone by white, and there is none past it.
+            if *v > 1.0 {
+                continue;
+            }
             let f = v.clamp(0.0, 1.0) * CURVE_STEPS as f32;
             let j = f as usize;
             let curved = table[j] + (table[j + 1] - table[j]) * (f - j as f32);
@@ -1198,7 +1264,8 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
     // automatic curve decided.
     if s.shadows != 0.0 || s.midtones != 0.0 || s.highlights != 0.0 {
         for i in 0..n {
-            light_new.d[i] = apply_zones(light_new.d[i], s.shadows, s.midtones, s.highlights);
+            light_new.d[i] = apply_zones_to(light_new.d[i], s.shadows, s.midtones, s.highlights,
+                                            top_lightness);
         }
         report.add("tone zones", json!({"applied": true,
             "shadows": round_to(s.shadows, 3), "midtones": round_to(s.midtones, 3),
@@ -1301,7 +1368,7 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
             // no room left in the gamut, nor skin, as far as it is protected.
             let room = kit::smoothstep(0.5 * analyze::NEUTRAL_CHROMA,
                                        2.0 * analyze::NEUTRAL_CHROMA, c)
-                * (1.0 - kit::smoothstep(0.85, 0.97, light_new.d[i]))
+                * (1.0 - kit::smoothstep(0.85, 0.97, light_new.d[i] / top_lightness))
                 * (1.0 - s.skin_protect * s.skin.likeness(hue, c));
             // The curve's own depth, before levels and contrast moved the
             // colour, on every colour.
@@ -1315,7 +1382,8 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
                 let l = light_new.d[i];
                 let fits = |g: f32| {
                     let (r, gg, bl) = kit::oklab_to_rgb_px(l, a.d[i] * g, b.d[i] * g);
-                    r.min(gg).min(bl) >= 0.0 && r.max(gg).max(bl) <= BOOST_HEADROOM
+                    let [r, gg, bl] = range.primaries([r, gg, bl]);
+                    r.min(gg).min(bl) >= 0.0 && r.max(gg).max(bl) <= BOOST_HEADROOM * range.peak()
                 };
                 if !fits(gain) {
                     let (mut lo, mut hi) = (1.0f32, gain);
@@ -1337,7 +1405,8 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
 
     // Focus recovery, before sharpening.
     if s.refocus > 0.0 && s.on("refocus") && focus_sigma > 0.0 {
-        let iterations = recover_focus(&mut light_new, focus_sigma, s.refocus, noise);
+        let iterations = recover_focus(&mut light_new, focus_sigma, s.refocus, noise,
+                                       top_lightness);
         report.add("focus recovery", json!({"applied": true,
             "sigma_px": round_to(focus_sigma, 2), "amount": round_to(s.refocus, 2),
             "iterations": iterations}));
@@ -1356,7 +1425,8 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
         for i in 0..n {
             let mut detail = light_new.d[i] - blurred.d[i];
             detail *= kit::smoothstep(floor, floor * 3.0, detail.abs());
-            light_new.d[i] = (light_new.d[i] + (detail * amount).clamp(-0.07, 0.07)).clamp(0.0, 1.0);
+            light_new.d[i] = (light_new.d[i] + (detail * amount).clamp(-0.07, 0.07))
+                .clamp(0.0, top_lightness);
         }
         report.add("sharpening", json!({"applied": true, "amount": round_to(amount, 3),
             "radius_px": round_to(sharpen_sigma, 2), "noise_floor": round_to(floor, 4)}));
@@ -1365,7 +1435,7 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
         report.skipped("sharpening", reason, json!({"noise": round_to(noise, 3)}));
     }
 
-    kit::to_gamut(&light_new, &a, &b)
+    kit::to_gamut_in(range, &light_new, &a, &b)
 }
 
 /// A measured amount, moved by the photographer's -1..1.
@@ -1378,7 +1448,7 @@ fn with_user(measured: f32, user: f32, ceiling: f32) -> f32 {
 }
 
 /// Undo a measured blur, as far as a blur can be undone.
-pub fn recover_focus(l: &mut Plane, sigma: f32, amount: f32, noise: f32) -> usize {
+pub fn recover_focus(l: &mut Plane, sigma: f32, amount: f32, noise: f32, top: f32) -> usize {
     // A wide blur needs more rounds than a narrow one, and a noisy frame can
     // afford fewer.
     let rounds = ((2.0 + 3.0 * sigma * amount) * (1.0 - 0.5 * noise)).round()
@@ -1398,7 +1468,7 @@ pub fn recover_focus(l: &mut Plane, sigma: f32, amount: f32, noise: f32) -> usiz
             // noise, the disagreement is the noise. Leave it alone.
             let live = residual * kit::smoothstep(guard, guard * 3.0, residual.abs());
             let moved = (l.d[i] + step * live - original.d[i]).clamp(-ceiling, ceiling);
-            l.d[i] = (original.d[i] + moved).clamp(0.0, 1.0);
+            l.d[i] = (original.d[i] + moved).clamp(0.0, top);
         }
     }
     rounds
@@ -1441,11 +1511,14 @@ pub struct ProcessArgs<'a> {
     /// framing and put through them with the frame; measured on the frame
     /// itself when none are given.
     pub vouched: Option<Vouched>,
+    /// What the picture is developed for. An HDR picture is given what was
+    /// decided for the ordinary one, so that the two are one photograph.
+    pub range: Range,
     pub progress: Option<&'a mut dyn FnMut(f32, &str)>,
 }
 
-/// Linear scene-referred RGB -> display-referred linear sRGB in [0,1], with
-/// what was decided along the way.
+/// Linear scene-referred RGB -> display-referred linear sRGB in the range
+/// asked for ([0,1], but for HDR), with what was decided along the way.
 pub fn process(mut img: Image, settings: &Settings, args: ProcessArgs, report: &mut Report)
                -> (Image, Decisions) {
     let p = args.preset;
@@ -1467,6 +1540,7 @@ pub fn process(mut img: Image, settings: &Settings, args: ProcessArgs, report: &
     };
 
     let measure = |img: &Image, rect: Option<Rect>| kit::thumbnail(&stats_view_img(img, rect), 1024);
+    let range = args.range;
     let vouched = match args.vouched {
         Some(v) => Some(v),
         None => Vouched::measure(&img, &p),
@@ -1493,16 +1567,16 @@ pub fn process(mut img: Image, settings: &Settings, args: ProcessArgs, report: &
 
     step(&mut progress, &mut mark);
     apply_local_tone_map(&mut img, &thumb, settings, &p, long_edge, &mut d, frozen,
-                         vouched.as_ref().map(|v| v.held.as_slice()), report);
+                         vouched.as_ref().map(|v| v.held.as_slice()), range, report);
     // Local filters on the light as it will be shown, before the shoulder
     // rolls it off; see `local` for why not earlier.
     crate::local::apply_filters(&mut img, &settings.filters, frame, args.masks);
     report.add("filters", json!({"count": settings.filters.len()}));
     step(&mut progress, &mut mark);
-    filmic(&mut img);
+    filmic_in(&mut img, range);
     step(&mut progress, &mut mark);
     let mut out = apply_perceptual(&img, settings, &p, noise, args.sharpen_sigma, args.focus_sigma, args.render_scale, long_edge, &mut d, frozen,
-                               report, args.stats_rect);
+                               report, args.stats_rect, range);
     if let Some(v) = &vouched {
         let (capped, lifted) = v.enforce(&mut out);
         report.add("bracket bounds", json!({"capped": capped, "lifted": lifted}));
@@ -1538,6 +1612,31 @@ mod tests {
         assert_eq!(unvouched, before.px()[3], "blown in every frame, white it may stay");
         let piece = v.crop(1, 0, 2, 1);
         assert_eq!((piece.held, piece.seen), (vec![0, 255], vec![255, 255]));
+    }
+
+    /// The HDR curve is the ordinary one up to its knee, and past it goes on
+    /// rising, without a kink, short of the peak; and so does letting go of
+    /// the tone map's compression.
+    #[test]
+    fn the_hdr_curve_goes_on_from_the_ordinary_one() {
+        assert_eq!(curve_hdr(0.3), curve(0.3));
+        assert_eq!(relaxed(HDR_KNEE.log2() - 1.0, 0.6), HDR_KNEE.log2() - 1.0);
+        let smooth = |f: &dyn Fn(f32) -> f32, at: f32| {
+            let slope = |from: f32, to: f32| (f(to) - f(from)) / (to - from);
+            let (a, b) = (slope(at - 0.01, at), slope(at, at + 0.01));
+            assert!((a - b).abs() < 0.03 * a, "a kink at {at}: {a} then {b}");
+        };
+        smooth(&curve_hdr, HDR_KNEE);
+        smooth(&|x| relaxed(x, 0.6), HDR_KNEE.log2());
+        let mut last = 0.0;
+        for i in 0..4000 {
+            let y = curve_hdr(i as f32 * 0.01);
+            assert!(y >= last && y <= kit::HDR_PEAK, "{last} then {y}");
+            last = y;
+        }
+        // Far past it, the levels are as far apart as the scene's were.
+        let (a, b) = (relaxed(2.0 * 0.6, 0.6), relaxed(5.0 * 0.6, 0.6));
+        assert!((b - a - 3.0).abs() < 0.35, "{}", b - a);
     }
 
     /// The roll-off toward a held highlight's ceiling leaves what is below its
@@ -1819,7 +1918,7 @@ mod tests {
             let mut img = src.clone();
             let mut report = Report::new();
             apply_local_tone_map(&mut img, &src.clone(), &s, &Preset::default(), src.w.max(src.h),
-                                 &mut Decisions::default(), false, None, &mut report);
+                                 &mut Decisions::default(), false, None, Range::Sdr, &mut report);
             fine_structure(&img)
         };
         let (soft, plain, crisp) = (run(-1.0), run(0.0), run(1.0));
@@ -1837,7 +1936,7 @@ mod tests {
             s.denoise = denoise;
             let mut report = Report::new();
             apply_perceptual(&src, &s, &Preset::default(), noise, 1.0, 0.0, 1.0,
-                             src.w.max(src.h), &mut Decisions::default(), false, &mut report, None);
+                             src.w.max(src.h), &mut Decisions::default(), false, &mut report, None, Range::Sdr);
             report.to_json()
         };
         let applied = |r: &Value, stage: &str| r[stage]["applied"].as_bool().unwrap_or(false);

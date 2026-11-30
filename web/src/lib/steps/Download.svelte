@@ -4,7 +4,7 @@
   import Slider from '$lib/components/Slider.svelte';
   import ColourOut from '$lib/components/ColourOut.svelte';
   import Section from '$lib/components/Section.svelte';
-  import { app, exportSpace } from '$lib/state.svelte.js';
+  import { app, canHdr, exportSpace, exportsCmyk, exportsHdr } from '$lib/state.svelte.js';
   import { NAME } from '$lib/brand.js';
   import { t, n, localized } from '$lib/i18n.svelte.js';
   import { lookLabel, formatLabel, stageText, errorText, saveFile } from '$lib/format.js';
@@ -24,11 +24,15 @@
   // the desktop app runs in on Linux, cannot): offered only where it works.
   const webp = typeof document !== 'undefined'
     && document.createElement('canvas').toDataURL('image/webp').startsWith('data:image/webp');
-  // CMYK goes into JPEG and TIFF only. The format chosen is kept as it was
-  // made; while CMYK rules it out, the first format that can is used.
-  const cmyk = $derived(exportSpace() !== 'srgb');
+  // CMYK goes into JPEG and TIFF only, HDR into those and 16-bit PNG. The
+  // format chosen is kept as it was
+  // made; while the space rules it out, the first format that can is used.
+  const cmyk = $derived(exportsCmyk());
+  const hdr = $derived(exportsHdr());
   const formats = $derived((app.info?.formats ?? [])
-    .filter((f) => (f.id !== 'webp' || webp) && (!cmyk || f.cmyk)));
+    .filter((f) => (f.id !== 'webp' || webp) && (!cmyk || f.cmyk) && (!hdr || f.hdr)));
+  // Whether this screen can show what HDR adds.
+  const bright = typeof matchMedia !== 'undefined' && matchMedia('(dynamic-range: high)').matches;
   const chosen = $derived(formats.some((f) => f.id === format) ? format : formats[0]?.id);
   // The grade is the one thing on this step's picture that is easy to have
   // forgotten, so it is named, when there is one.
@@ -138,10 +142,23 @@
       <label for="format">{t('download.format')}</label>
       <select id="format" value={chosen} onchange={(e) => (format = e.currentTarget.value)}>
         {#each formats as option}
-          <option value={option.id}>{formatLabel(option.id)}</option>
+          <option value={option.id}>{formatLabel(hdr && option.id === 'tiff' ? 'tiffFloat' : option.id)}</option>
         {/each}
       </select>
     </div>
+
+    {#if canHdr()}
+      <label class="check">
+        <input type="checkbox" checked={hdr}
+               onchange={(e) => (app.colour.space = e.currentTarget.checked ? 'hdr' : 'srgb')} />
+        <span>{t('hdr.label')}<em>{t('hdr.hint')}</em></span>
+      </label>
+      {#if hdr}
+        <p class="hint small">{t(`hdr.in.${chosen}`)}</p>
+        {#if app.colour.proof}<p class="hint small">{t('hdr.proofed')}</p>
+        {:else if !bright}<p class="hint small">{t('hdr.screen')}</p>{/if}
+      {/if}
+    {/if}
 
     {#if lossy}
       <Slider label={t('download.quality')} bind:value={quality}
@@ -163,7 +180,7 @@
          says when something in here is changing the download or the view. -->
     <div class="advanced">
       <Section title={t('download.advanced')} group="download"
-               edited={exportSpace() !== 'srgb' || app.colour.proof}>
+               edited={cmyk || app.colour.proof}>
         <ColourOut />
         <button class="ghost roll" onclick={slice} disabled={working}>{t('slice.fromDevelop')}</button>
         <p class="hint small">{t('slice.fromDevelopHint')}</p>

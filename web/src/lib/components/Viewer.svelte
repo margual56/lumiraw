@@ -50,10 +50,6 @@
     }
   }
 
-  // The picture on screen is an HDR one: told by the picture, not by the
-  // setting, which changes before the picture does.
-  const isHdr = $derived(!!src && [app.preview, app.output].some((p) => p.hdr && p.image === src));
-
   // The picture's own pixels at its own size, read once per picture, for the
   // histogram and the clipping overlay.
   let stats = $state(null);
@@ -330,7 +326,7 @@
   {#if app.colour.proof && src && !zoomed}
     <span class="tag proof-tag">{t('colour.proofTag', { name: app.colour.profile?.name ?? '' })}</span>
   {/if}
-  {#if isHdr && !zoomed && !(holding && before)}
+  {#if comparable && !zoomed && !(holding && before)}
     <HdrTag />
   {/if}
   {#if children && placement.width && !zoomed}

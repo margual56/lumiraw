@@ -135,10 +135,10 @@ export const app = $state({
 
   // Rendered results, each tagged with the settings they were produced from.
   frame: { key: null, image: '', angle: 0 },   // framing step: whole canvas, uncropped
-  preview: { key: null, image: '', hdr: false },    // the cropped picture
-  wipe: { key: null, before: '', after: '', hdr: false },
+  preview: { key: null, image: '' },    // the cropped picture
+  wipe: { key: null, before: '', after: '' },
   ungraded: { key: null, image: '' },   // grade step's "before": everything but the grade
-  output: { key: null, image: '', hdr: false },     // download step, fully graded
+  output: { key: null, image: '' },     // download step, fully graded
   // The piece of the picture the 100 % view is showing, at full resolution,
   // while that view is open.
   full: { key: null, bitmap: null, x: 0, y: 0, width: 0, height: 0, fullWidth: 0, fullHeight: 0 },
@@ -251,10 +251,10 @@ export function resetForNewPhoto() {
   app.job = null;
   app.progress = null;
   app.frame = { key: null, image: '', angle: 0 };
-  app.preview = { key: null, image: '', hdr: false };
-  app.wipe = { key: null, before: '', after: '', hdr: false };
+  app.preview = { key: null, image: '' };
+  app.wipe = { key: null, before: '', after: '' };
   app.ungraded = { key: null, image: '' };
-  app.output = { key: null, image: '', hdr: false };
+  app.output = { key: null, image: '' };
   app.full.bitmap?.close();
   app.full = { key: null, bitmap: null, x: 0, y: 0, width: 0, height: 0,
                fullWidth: 0, fullHeight: 0 };

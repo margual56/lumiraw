@@ -29,7 +29,7 @@
   import { remember, forget } from '$lib/memory.js';
   import { latest } from '$lib/latest.js';
   import {
-    app, settingsKey, viewKey, shownKeyOf, proofParam, previewsHdr, shownKey, isBlank, stepVisible, setStraight, ungraded, defaultSettings,
+    app, settingsKey, viewKey, exportsHdr, setSpace, shownKeyOf, proofParam, previewsHdr, shownKey, isBlank, stepVisible, setStraight, ungraded, defaultSettings,
     STEPS, UPLOAD, FRAME, REFOCUS, EXPOSURE, WB, VIBRANCE, LOCAL, COMPARE, LOOKS, DOWNLOAD,
   } from '$lib/state.svelte.js';
 
@@ -145,7 +145,7 @@
         done(() => {
           // A frame made while dragging is a quick one, and is made again
           // properly once the control is let go.
-          app.preview = { key: live ? `${key}|live` : key, image: out.image, hdr: wide };
+          app.preview = { key: live ? `${key}|live` : key, image: out.image };
           app.focus = out.report?.focus ?? app.focus;
           app.toggles = out.toggles;
         });
@@ -166,7 +166,7 @@
         const wide = hdr && mine === token
           ? await api.renderHdr({ settings: app.settings, size: 1300 }) : null;
         done(() => {
-          app.wipe = { key, before: out.before, after: wide?.image ?? out.after, hdr: !!wide };
+          app.wipe = { key, before: out.before, after: wide?.image ?? out.after };
           app.toggles = out.toggles;
         });
       } else if (step === DOWNLOAD && app.output.key !== key) {
@@ -174,7 +174,7 @@
           ? await api.renderHdr({ settings: app.settings, size: 1300 })
           : await api.render({ settings: app.settings, size: 1300, proof });
         done(() => {
-          app.output = { key, image: out.image, hdr };
+          app.output = { key, image: out.image };
           app.toggles = out.toggles ?? app.toggles;
         });
       }
@@ -355,6 +355,14 @@
       </span>
       <span class="file-label">{fileLabel}</span>
       <span class="nav-end">
+      {#if app.id && app.step !== UPLOAD}
+        <button class="ghost hdr" class:on={exportsHdr()}
+                aria-label={t(exportsHdr() ? 'hdr.disable' : 'hdr.enable')}
+                onclick={() => setSpace(exportsHdr() ? 'srgb' : 'hdr')}>
+          <span class="full">{t(exportsHdr() ? 'hdr.disable' : 'hdr.enable')}</span>
+          <span class="short" aria-hidden="true">HDR</span>
+        </button>
+      {/if}
       {#if app.id && app.step < DOWNLOAD - 1}
         <button class="ghost skip" onclick={() => go(DOWNLOAD)} title={t('nav.straight.why')}>
           {t('nav.straight')}
@@ -387,6 +395,12 @@
 
   /* The way out to the other tool, under the drop zone rather than beside it. */
   .nav-end { display: flex; gap: 8px; }
+  .hdr {
+    white-space: nowrap;
+    &.on { border-color: var(--color-accent); }
+    .short { display: none; }
+    @include phone { .full { display: none; } .short { display: inline; } }
+  }
   .nav-start {
     display: flex; gap: 6px;
     .icon {

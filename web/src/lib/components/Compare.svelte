@@ -5,7 +5,7 @@
   import { t } from '$lib/i18n.svelte.js';
 
   let { before = '', after = '', busy = false,
-        hdr = false,           // the "after" is an HDR picture
+        hdr = false,           // say whether the picture will be written in HDR
         beforeLabel = null, afterLabel = null,
         // For pictures on a page rather than in the app: what each one shows,
         // and whether it may wait until it is scrolled to.

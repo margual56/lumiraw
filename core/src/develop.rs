@@ -49,6 +49,9 @@ pub struct Development {
     /// Whether deep noise reduction was asked for when the file was opened,
     /// and what it measured if it could run.
     deep_denoise: Option<Option<crate::denoise::Noise>>,
+    /// How near every pixel of a single raw came to clipping on the sensor
+    /// (`Decoded::saturation`); empty for a merge or a stack.
+    saturation: Vec<u8>,
 }
 
 /// A preview developed up to `finish`, and everything that went into it.
@@ -116,8 +119,9 @@ impl Development {
     pub fn open_with(filename: &str, bytes: &[u8], db: Option<&Database>,
                      denoiser: Option<decode::Denoiser>) -> Result<Development, decode::DecodeError> {
         let asked = denoiser.is_some();
-        let d = decode::decode_with(bytes, denoiser)?;
+        let d = decode::decode_with_saturation(bytes, denoiser)?;
         let mut dev = Self::from_frame(filename, d.img, d.meta, decode::collect_exif(bytes), db);
+        dev.saturation = d.saturation;
         dev.deep_denoise = asked.then_some(d.denoised);
         // The ISO no longer says how noisy the frame is. Only the noise
         // measured on the cleaned frame decides from here, or the usual noise
@@ -172,6 +176,7 @@ impl Development {
             graded: None,
             masks: None,
             deep_denoise: None,
+            saturation: Vec::new(),
         }
     }
 
@@ -224,10 +229,10 @@ impl Development {
     }
 
     /// Lens-corrected linear image at the requested size.
-    fn corrected(&mut self, s: &Settings, long_edge: Option<usize>, crop: bool,
+    fn corrected(&mut self, s: &Settings, long_edge: Option<usize>, crop: bool, range: Range,
                  progress: &mut Option<&mut dyn FnMut(f32, &str)>)
                  -> (Image, Map<String, Value>, Option<Rect>, Option<grade::Vouched>) {
-        let key = corrected_key(s, long_edge, crop);
+        let key = format!("{}|{range:?}", corrected_key(s, long_edge, crop));
         // The measurements travel with the cached proxy.
         if let Some((_, img, rect, infos, marks)) = self.cache.iter().find(|c| c.0 == key) {
             return (img.clone(), infos.clone(), *rect, marks.clone());
@@ -245,6 +250,11 @@ impl Development {
         let preset = profile::tune(&s.preset_obj(), &self.profile);
         let mut marks = (preset.keep_highlights && preset.bracket_floor > 0.0)
             .then(|| grade::Vouched::marks(&src, preset.bracket_floor));
+        // For an HDR picture of a single raw, what its sensor clipped.
+        if marks.is_none() && range == Range::Hdr && !self.saturation.is_empty() {
+            marks = Some(grade::Vouched::clipped(
+                &crate::merge::fullest(&self.saturation, &self.linear, &src), &src));
+        }
         if let Some(m) = &self.lens_for(s) {
             if s.on("lens_vignetting") {
                 if let Some(cb) = progress.as_mut() {
@@ -385,7 +395,7 @@ impl Development {
         // `stats_rect`: the estimators measure only the picture, see
         // `corrected` and geometry::stats_view.
         let (src, lens_info, stats_rect, marks) =
-            self.corrected(settings, long_edge, crop, &mut progress);
+            self.corrected(settings, long_edge, crop, range, &mut progress);
         self.report_lens(settings, &lens_info, report);
 
         // Of the whole frame, not of what the framing kept of it.
@@ -499,7 +509,7 @@ impl Development {
         let fresh = !matches!(&self.full_frame, Some((k, spots, _, _)) if *k == key && *spots == settings.spots);
         if fresh {
             self.full_frame = None;
-            let (mut full, _, _, marks) = self.corrected(settings, None, true, &mut progress);
+            let (mut full, _, _, marks) = self.corrected(settings, None, true, Range::Sdr, &mut progress);
             crate::local::heal(&mut full, &settings.spots, None);
             self.full_frame = Some((key, settings.spots.clone(), full, marks));
         }

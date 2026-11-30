@@ -18,7 +18,7 @@ pub struct Frame {
 
 impl Frame {
     pub fn open(name: &str, bytes: &[u8]) -> Result<Frame, decode::DecodeError> {
-        let decoded = decode::decode_with_saturation(bytes)?;
+        let decoded = decode::decode_with_saturation(bytes, None)?;
         Ok(Frame { name: name.to_string(), linear: decoded.img, meta: decoded.meta,
                    exif: decode::collect_exif(bytes), saturation: decoded.saturation })
     }
@@ -402,7 +402,7 @@ fn arbitrable_at(level: f32, fullness: f32) -> bool {
 
 /// The fullest any sensor pixel got under each pixel of `thumb`, a smaller
 /// copy of `full_size`; empty when `saturation` is.
-fn fullest(saturation: &[u8], full_size: &Image, thumb: &Image) -> Vec<f32> {
+pub(crate) fn fullest(saturation: &[u8], full_size: &Image, thumb: &Image) -> Vec<f32> {
     if saturation.len() != full_size.w * full_size.h {
         return Vec::new();
     }

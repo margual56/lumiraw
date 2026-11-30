@@ -909,13 +909,19 @@ pub struct Vouched {
     pub w: usize,
     pub held: Vec<u8>,
     pub seen: Vec<u8>,
+    /// How far each pixel was clipped, and so how little its colour is to be
+    /// trusted: in a merge, by the darkest frame; in a single raw, by its own
+    /// sensor (`clipped`), which vouches for nothing else.
+    pub clip: Vec<u8>,
 }
 
 /// Below this share of the darkest frame's ceiling a merged value was held.
 const HELD_BELOW: f32 = 0.95;
+/// From this share of the sensor's ceiling a channel's reading is in doubt.
+const CLIPPED_FROM: f32 = 0.9;
 
 impl Vouched {
-    /// The weights as an image, `[held, seen, 0]`, from a merged frame's own
+    /// The weights as an image, `[held, seen, clip]`, from a merged frame's own
     /// values (in the darkest frame's light, so 1 is its ceiling) and the
     /// brightest frame's noise floor in them (`Preset::bracket_floor`). An
     /// image, so that it can go through the same lens geometry and framing
@@ -928,8 +934,18 @@ impl Vouched {
             // Fully seen from half the floor: the merge averages the darker
             // frames' readings in, which can leave it a little under what the
             // brightest frame alone saw.
-            *m = [1.0 - kit::smoothstep(HELD_BELOW, 1.0, top),
-                  kit::smoothstep(0.25 * floor, 0.5 * floor, top), 0.0];
+            let clip = kit::smoothstep(HELD_BELOW, 1.0, top);
+            *m = [1.0 - clip, kit::smoothstep(0.25 * floor, 0.5 * floor, top), clip];
+        }
+        out
+    }
+
+    /// The marks of a single raw, from how full its sensor was at each pixel of
+    /// `size`.
+    pub fn clipped(full: &[f32], size: &Image) -> Image {
+        let mut out = Image::new(size.w, size.h);
+        for (m, f) in out.px_mut().iter_mut().zip(full) {
+            m[2] = kit::smoothstep(CLIPPED_FROM, 1.0, *f);
         }
         out
     }
@@ -942,6 +958,7 @@ impl Vouched {
             w: marks.w,
             held: marks.px().iter().map(|m| weight(m[0])).collect(),
             seen: marks.px().iter().map(|m| weight(m[1])).collect(),
+            clip: marks.px().iter().map(|m| weight(m[2])).collect(),
         }
     }
 
@@ -949,7 +966,7 @@ impl Vouched {
     pub fn crop(&self, x: usize, y: usize, w: usize, h: usize) -> Vouched {
         let rows = |v: &[u8]| (y..y + h).flat_map(|r| v[r * self.w + x..][..w].iter().copied())
             .collect();
-        Vouched { w, held: rows(&self.held), seen: rows(&self.seen) }
+        Vouched { w, held: rows(&self.held), seen: rows(&self.seen), clip: rows(&self.clip) }
     }
 
     /// For a merged frame (`Preset::keep_highlights`) straight from the merge,
@@ -1072,67 +1089,82 @@ impl HeldCeiling {
 
 /// Scene-linear -> display-linear with a filmic shoulder.
 pub fn filmic(img: &mut Image) {
-    filmic_in(img, Range::Sdr)
+    for px in img.px_mut() {
+        *px = filmic_px(*px, Range::Sdr, curve);
+    }
 }
 
-/// `filmic`, for a picture in `range`.
-pub fn filmic_in(img: &mut Image, range: Range) {
-    match range {
-        Range::Sdr => filmic_with(img, range, curve),
-        Range::Hdr => filmic_with(img, range, curve_hdr),
+/// `filmic`, for an HDR screen. `clip` is how little each pixel's colour is to
+/// be trusted (`Vouched::clip`): an ordinary screen's curve bleaches a clipped
+/// highlight on its way to white, so one is given no more colour here than
+/// that leaves it.
+pub fn filmic_hdr(img: &mut Image, clip: Option<&[u8]>) {
+    for (i, px) in img.px_mut().iter_mut().enumerate() {
+        let out = filmic_px(*px, Range::Hdr, curve_hdr);
+        let doubt = clip.map_or(0.0, |c| c[i] as f32 / 255.0);
+        *px = if doubt > 0.0 { bleached(out, filmic_px(*px, Range::Sdr, curve), doubt) } else { out };
     }
+}
+
+/// `px` with its chroma, for its lightness, brought down to `to`'s, by `share`.
+fn bleached(px: [f32; 3], to: [f32; 3], share: f32) -> [f32; 3] {
+    let (l, a, b) = kit::rgb_to_oklab_px(px[0], px[1], px[2]);
+    let (lt, at, bt) = kit::rgb_to_oklab_px(to[0], to[1], to[2]);
+    let (chroma, want) = (a.hypot(b) / l.max(EPS), at.hypot(bt) / lt.max(EPS));
+    if want >= chroma {
+        return px;
+    }
+    let keep = 1.0 + (want / chroma - 1.0) * share;
+    let (r, g, bl) = kit::oklab_to_rgb_px(l, a * keep, b * keep);
+    [r, g, bl]
 }
 
 #[inline(always)]
-fn filmic_with(img: &mut Image, range: Range, tone: impl Fn(f32) -> f32) {
+fn filmic_px(px: [f32; 3], range: Range, tone: impl Fn(f32) -> f32) -> [f32; 3] {
     let peak = range.peak();
-    for px in img.d.chunks_exact_mut(3) {
-        // Scaled by the brightest channel, not by luminance: a saturated colour
-        // has little luminance for its brightest channel, so a ratio taken from
-        // luminance sends that channel past white, where it clips flat.
-        let norm = px[0].max(px[1]).max(px[2]).max(EPS);
-        let ty = tone(norm);
-        let w = kit::smoothstep(0.55 * peak, peak, ty);
-        let hue_preserving = [px[0] * (ty / norm), px[1] * (ty / norm), px[2] * (ty / norm)];
-        let mut out = hue_preserving;
-        if w > 0.0 {
-            for c in 0..3 {
-                out[c] = hue_preserving[c] * (1.0 - w) + tone(px[c]) * w;
-            }
-            // Keep the per-channel curve's lightness and chroma (it bleaches
-            // bright colours toward white) but the hue-preserving curve's hue.
-            let (_, a0, b0) = kit::rgb_to_oklab_px(hue_preserving[0], hue_preserving[1],
-                                                   hue_preserving[2]);
-            let c0 = a0.hypot(b0);
-            if c0 > 1e-4 {
-                let (l, a, b) = kit::rgb_to_oklab_px(out[0], out[1], out[2]);
-                let chroma = a.hypot(b);
-                let at = |k: f32| {
-                    let (r, g, bl) = kit::oklab_to_rgb_px(l, a0 / c0 * chroma * k,
-                                                          b0 / c0 * chroma * k);
-                    [r, g, bl]
-                };
-                let fits = |c: [f32; 3]| range.holds(c, 1e-4);
-                out = at(1.0);
-                // Turned back to the hue it should have, a colour near white
-                // can land outside the gamut: take its chroma down until it
-                // fits, keeping its lightness and its hue.
-                if !fits(out) {
-                    let (mut lo, mut hi) = (0.0f32, 1.0f32);
-                    for _ in 0..10 {
-                        let mid = 0.5 * (lo + hi);
-                        if fits(at(mid)) { lo = mid } else { hi = mid }
-                    }
-                    out = at(lo);
-                }
-            }
-        }
+    // Scaled by the brightest channel, not by luminance: a saturated colour
+    // has little luminance for its brightest channel, so a ratio taken from
+    // luminance sends that channel past white, where it clips flat.
+    let norm = px[0].max(px[1]).max(px[2]).max(EPS);
+    let ty = tone(norm);
+    let w = kit::smoothstep(0.55 * peak, peak, ty);
+    let hue_preserving = [px[0] * (ty / norm), px[1] * (ty / norm), px[2] * (ty / norm)];
+    let mut out = hue_preserving;
+    if w > 0.0 {
         for c in 0..3 {
-            // Nothing the curve makes is past white; below black stays loose,
-            // for the gamut mapping at the end to deal with.
-            px[c] = out[c].clamp(-1.0, peak);
+            out[c] = hue_preserving[c] * (1.0 - w) + tone(px[c]) * w;
+        }
+        // Keep the per-channel curve's lightness and chroma (it bleaches
+        // bright colours toward white) but the hue-preserving curve's hue.
+        let (_, a0, b0) = kit::rgb_to_oklab_px(hue_preserving[0], hue_preserving[1],
+                                               hue_preserving[2]);
+        let c0 = a0.hypot(b0);
+        if c0 > 1e-4 {
+            let (l, a, b) = kit::rgb_to_oklab_px(out[0], out[1], out[2]);
+            let chroma = a.hypot(b);
+            let at = |k: f32| {
+                let (r, g, bl) = kit::oklab_to_rgb_px(l, a0 / c0 * chroma * k,
+                                                      b0 / c0 * chroma * k);
+                [r, g, bl]
+            };
+            let fits = |c: [f32; 3]| range.holds(c, 1e-4);
+            out = at(1.0);
+            // Turned back to the hue it should have, a colour near white
+            // can land outside the gamut: take its chroma down until it
+            // fits, keeping its lightness and its hue.
+            if !fits(out) {
+                let (mut lo, mut hi) = (0.0f32, 1.0f32);
+                for _ in 0..10 {
+                    let mid = 0.5 * (lo + hi);
+                    if fits(at(mid)) { lo = mid } else { hi = mid }
+                }
+                out = at(lo);
+            }
         }
     }
+    // Nothing the curve makes is past the top; below black stays loose, for
+    // the gamut mapping at the end to deal with.
+    out.map(|v| v.clamp(-1.0, peak))
 }
 
 // Perceptual stages (Oklab)
@@ -1609,7 +1641,10 @@ pub fn process(mut img: Image, settings: &Settings, args: ProcessArgs, report: &
     crate::local::apply_filters(&mut img, &settings.filters, frame, args.masks);
     report.add("filters", json!({"count": settings.filters.len()}));
     step(&mut progress, &mut mark);
-    filmic_in(&mut img, range);
+    match range {
+        Range::Sdr => filmic(&mut img),
+        Range::Hdr => filmic_hdr(&mut img, vouched.as_ref().map(|v| v.clip.as_slice())),
+    }
     step(&mut progress, &mut mark);
     let mut out = apply_perceptual(&img, settings, &p, noise, args.sharpen_sigma, args.focus_sigma, args.render_scale, long_edge, &mut d, frozen,
                                report, args.stats_rect, range);
@@ -1634,7 +1669,8 @@ mod tests {
         img.px_mut().copy_from_slice(&[[1.0, 0.9, 0.2], [0.0002, 0.0001, 0.0003],
                                        [0.3, 0.2, 0.1], [1.0, 1.0, 1.0]]);
         let before = img.clone();
-        let v = Vouched { w: 4, held: vec![255, 0, 255, 0], seen: vec![0, 255, 255, 0] };
+        let v = Vouched { w: 4, held: vec![255, 0, 255, 0], seen: vec![0, 255, 255, 0],
+                          clip: vec![0; 4] };
         let (capped, lifted) = v.enforce(&mut img, Range::Sdr);
         assert_eq!((capped, lifted), (1, 1));
         let [held, seen, clear, unvouched] = [0, 1, 2, 3].map(|i| img.px()[i]);
@@ -1704,11 +1740,33 @@ mod tests {
         // Held pixels past the peak come back under it, in order.
         let mut img = Image::new(2, 1);
         img.px_mut().copy_from_slice(&[[kit::HDR_PEAK, 4.0, 1.0], [kit::HDR_PEAK; 3]]);
-        Vouched { w: 2, held: vec![255, 0], seen: vec![0, 0] }.enforce(&mut img, Range::Hdr);
+        Vouched { w: 2, held: vec![255, 0], seen: vec![0, 0], clip: vec![0, 255] }.enforce(&mut img, Range::Hdr);
         let [held, free] = [img.px()[0], img.px()[1]];
         assert!(Range::Hdr.primaries(held).iter().all(|v| *v <= kit::HDR_PEAK * HELD_TOP_RGB + 1e-3), "{held:?}");
         assert!(held[0] > held[1] && held[1] > held[2]);
         assert_eq!(free, [kit::HDR_PEAK; 3]);
+    }
+
+    /// A clipped highlight is given no more colour on an HDR screen than an
+    /// ordinary one leaves it, at the same lightness; one that was not clipped
+    /// keeps its own.
+    #[test]
+    fn a_clipped_highlight_keeps_no_colour_it_did_not_record() {
+        let sat = |p: [f32; 3]| {
+            let (l, a, b) = kit::rgb_to_oklab_px(p[0], p[1], p[2]);
+            (a.hypot(b) / l, l)
+        };
+        let light = [2.0, 1.7, 1.2];
+        let mut img = Image::new(2, 1);
+        img.px_mut().copy_from_slice(&[light; 2]);
+        let mut sdr = img.clone();
+        filmic(&mut sdr);
+        filmic_hdr(&mut img, Some(&[255, 0]));
+        let ((clipped, lc), (kept, lk)) = (sat(img.px()[0]), sat(img.px()[1]));
+        let (ordinary, _) = sat(sdr.px()[0]);
+        assert!((clipped - ordinary).abs() < 1e-3, "{clipped} against {ordinary}");
+        assert!(kept > 2.0 * clipped, "{kept} against {clipped}");
+        assert!((lc - lk).abs() < 1e-3, "the lightness moved: {lc} against {lk}");
     }
 
     /// A merged bracket's shoulder leaves the shadows and midtones where the

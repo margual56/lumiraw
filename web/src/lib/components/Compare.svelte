@@ -1,9 +1,11 @@
 <script>
   /** Before/after wipe.  The container hugs the picture so the divider and the
    *  clipped "after" layer line up with it exactly. */
+  import HdrTag from './HdrTag.svelte';
   import { t } from '$lib/i18n.svelte.js';
 
   let { before = '', after = '', busy = false,
+        hdr = false,           // the "after" is an HDR picture
         beforeLabel = null, afterLabel = null,
         // For pictures on a page rather than in the app: what each one shows,
         // and whether it may wait until it is scrolled to.
@@ -52,6 +54,7 @@
        loading={lazy ? 'lazy' : undefined} {width} {height} />
   <span class="tag left">{beforeLabel ?? t('compare.before')}</span>
   <span class="tag right">{afterLabel ?? t('compare.after')}</span>
+  {#if hdr}<HdrTag />{/if}
   <div class="divider"><i></i></div>
 </div>
 

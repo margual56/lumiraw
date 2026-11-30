@@ -5,6 +5,7 @@
   import ColourOut from '$lib/components/ColourOut.svelte';
   import Section from '$lib/components/Section.svelte';
   import { app, exportSpace, exportsCmyk, exportsHdr, setSpace } from '$lib/state.svelte.js';
+  import { hdrScreen } from '$lib/hdrscreen.svelte.js';
   import { NAME } from '$lib/brand.js';
   import { t, n, localized } from '$lib/i18n.svelte.js';
   import { lookLabel, formatLabel, stageText, errorText, saveFile } from '$lib/format.js';
@@ -31,8 +32,6 @@
   const hdr = $derived(exportsHdr());
   const formats = $derived((app.info?.formats ?? [])
     .filter((f) => (f.id !== 'webp' || webp) && (!cmyk || f.cmyk) && (!hdr || f.hdr)));
-  // Whether this screen can show what HDR adds.
-  const bright = typeof matchMedia !== 'undefined' && matchMedia('(dynamic-range: high)').matches;
   const chosen = $derived(formats.some((f) => f.id === format) ? format : formats[0]?.id);
   // The grade is the one thing on this step's picture that is easy to have
   // forgotten, so it is named, when there is one.
@@ -155,7 +154,7 @@
     {#if hdr}
       <p class="hint small">{t(`hdr.in.${chosen}`)}</p>
       {#if app.colour.proof}<p class="hint small">{t('hdr.proofed')}</p>
-      {:else if !bright}<p class="hint small">{t('hdr.screen')}</p>{/if}
+      {:else if !hdrScreen()}<p class="hint small">{t('hdr.screen')}</p>{/if}
     {/if}
 
     {#if lossy}

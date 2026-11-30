@@ -275,6 +275,7 @@ export default {
   'hdr.in.png16': 'PQ en BT.2020. Un visor sin HDR puede mostrarlo deslavado; el JPEG vale en todas partes.',
   'hdr.in.tiff': 'Luz lineal en coma flotante de 32 bits, para seguir editando. Pocos visores lo abren.',
   'hdr.screen': 'Esta pantalla o navegador no indica HDR, así que aquí la foto se ve como sin él.',
+  'hdr.offScreen': 'no en esta pantalla',
   'hdr.proofed': 'La prueba en pantalla muestra la foto normal: en papel no hay HDR.',
   'error.bad_profile': 'No se ha podido usar ese perfil. {message}',
 
@@ -553,6 +554,7 @@ export default {
   'merge.running': 'Fusionando…',
   'merge.result': 'Fusionada',
   'merge.resultBody': '{frames} tomas, {range} pasos de rango, reveladas a partir de {reference}.',
+  'merge.hdr': 'Se muestra y se guarda en HDR. Puedes quitarlo en el paso de descarga.',
   'merge.shifts': 'La alineación movió las tomas hasta {pixels} px.',
   'merge.noShifts': 'Las tomas ya estaban alineadas.',
   'merge.ghosted': 'El {percent} de la imagen se tomó solo de la toma de referencia, donde algo se había movido.',

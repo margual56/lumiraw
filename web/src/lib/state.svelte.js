@@ -135,8 +135,8 @@ export const app = $state({
 
   // Rendered results, each tagged with the settings they were produced from.
   frame: { key: null, image: '', angle: 0 },   // framing step: whole canvas, uncropped
-  preview: { key: null, image: '' },    // the cropped picture
-  wipe: { key: null, before: '', after: '' },
+  preview: { key: null, image: '', hdr: false },    // the cropped picture
+  wipe: { key: null, before: '', after: '', hdr: false },
   ungraded: { key: null, image: '' },   // grade step's "before": everything but the grade
   output: { key: null, image: '', hdr: false },     // download step, fully graded
   // The piece of the picture the 100 % view is showing, at full resolution,
@@ -197,8 +197,6 @@ export const proofParam = () => proof;
 const proofTag = $derived(proof ? `|proof:${proof}:${app.colour.profile?.id ?? ''}` : '');
 const view = $derived(key + proofTag);
 export const viewKey = () => view;
-/** The view key for settings other than the current ones. */
-export const viewKeyOf = (settings) => keyOf(settings) + proofTag;
 
 // What a download is written in, as the module takes it. The choice stays as
 // it was made; an RGB printer's profile only means it cannot be CMYK now.
@@ -216,11 +214,16 @@ const space = $derived.by(() => {
 });
 export const exportSpace = () => space;
 export const exportsHdr = () => space === 'hdr';
-// The download step previews in HDR what it will write in HDR, but for a proof:
-// print has no HDR. A key of its own, since no other step shows it.
+// What will be written in HDR is previewed in HDR, but for a proof: print has no
+// HDR. The steps that show it key their pictures on it; framing does not.
 const hdrPreview = $derived(space === 'hdr' && !proof);
 export const previewsHdr = () => hdrPreview;
-export const outputKey = () => (hdrPreview ? `${view}|hdr` : view);
+const hdrTag = $derived(hdrPreview ? '|hdr' : '');
+export const shownKey = () => view + hdrTag;
+/** The same for settings other than the current ones. */
+export const shownKeyOf = (settings) => keyOf(settings) + proofTag + hdrTag;
+/** Whether a merge made now will be written in HDR. */
+export const mergesHdr = () => app.colour.mergeSpace === 'hdr';
 export const exportsCmyk = () => space.startsWith('cmyk');
 
 /** Whether a settings key is for settings nobody has touched. */
@@ -248,8 +251,8 @@ export function resetForNewPhoto() {
   app.job = null;
   app.progress = null;
   app.frame = { key: null, image: '', angle: 0 };
-  app.preview = { key: null, image: '' };
-  app.wipe = { key: null, before: '', after: '' };
+  app.preview = { key: null, image: '', hdr: false };
+  app.wipe = { key: null, before: '', after: '', hdr: false };
   app.ungraded = { key: null, image: '' };
   app.output = { key: null, image: '', hdr: false };
   app.full.bitmap?.close();

@@ -8,7 +8,7 @@
   import * as api from '$lib/api.js';
   import { t, n, signed, shutter, loose, localized } from '$lib/i18n.svelte.js';
   import { errorText, RAW_ACCEPT } from '$lib/format.js';
-  import { app, resetForNewPhoto, FRAME } from '$lib/state.svelte.js';
+  import { app, mergesHdr, resetForNewPhoto, FRAME } from '$lib/state.svelte.js';
 
   /** How the frames are combined. The exposure merge decodes each frame as it
    *  is added, to check the bracket early; a stack only reads its metadata
@@ -552,6 +552,7 @@
             reference: result.referenceName,
           })}</p>
           <ul class="notes">
+            {#if mergesHdr()}<li>{t('merge.hdr')}</li>{/if}
             <li>{maxShift > 0
               ? t('merge.shifts', { pixels: maxShift })
               : t('merge.noShifts')}</li>

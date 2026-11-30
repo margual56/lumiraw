@@ -131,9 +131,9 @@ export async function setDeepDenoise(on) {
     const info = await api.upload(file, { deep: on });
     app.info = { ...info, id: app.id, original_name: app.info?.original_name ?? info.original_name };
     app.settings.deep_denoise = on;
-    app.preview = { key: null, image: '' };
+    app.preview = { key: null, image: '', hdr: false };
     app.frame = { key: null, image: '', angle: 0 };
-    app.wipe = { key: null, before: '', after: '' };
+    app.wipe = { key: null, before: '', after: '', hdr: false };
     app.ungraded = { key: null, image: '' };
     app.output = { key: null, image: '', hdr: false };
   } catch (err) {

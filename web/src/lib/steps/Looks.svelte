@@ -38,7 +38,7 @@
   <div class="view">
     {#if wipe}
       <Compare before={app.ungraded.image} after={app.preview.image} busy={app.busy && !app.live}
-               beforeLabel={t('grade.without')} afterLabel={t('grade.with')} />
+               hdr={app.preview.hdr} beforeLabel={t('grade.without')} afterLabel={t('grade.with')} />
     {:else}
       <Viewer src={app.preview.image} busy={app.busy && !app.live} />
     {/if}

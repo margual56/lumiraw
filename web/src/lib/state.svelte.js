@@ -137,7 +137,7 @@ export const app = $state({
   preview: { key: null, image: '' },    // the cropped picture
   wipe: { key: null, before: '', after: '' },
   ungraded: { key: null, image: '' },   // grade step's "before": everything but the grade
-  output: { key: null, image: '' },     // download step, fully graded
+  output: { key: null, image: '', hdr: false },     // download step, fully graded
   // The piece of the picture the 100 % view is showing, at full resolution,
   // while that view is open.
   full: { key: null, bitmap: null, x: 0, y: 0, width: 0, height: 0, fullWidth: 0, fullHeight: 0 },
@@ -247,7 +247,7 @@ export function resetForNewPhoto() {
   app.preview = { key: null, image: '' };
   app.wipe = { key: null, before: '', after: '' };
   app.ungraded = { key: null, image: '' };
-  app.output = { key: null, image: '' };
+  app.output = { key: null, image: '', hdr: false };
   app.full.bitmap?.close();
   app.full = { key: null, bitmap: null, x: 0, y: 0, width: 0, height: 0,
                fullWidth: 0, fullHeight: 0 };

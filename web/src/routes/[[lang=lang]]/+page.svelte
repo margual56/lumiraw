@@ -165,7 +165,7 @@
           ? await api.renderHdr({ settings: app.settings, size: 1300 })
           : await api.render({ settings: app.settings, size: 1300, proof });
         done(() => {
-          app.output = { key, image: out.image };
+          app.output = { key, image: out.image, hdr };
           app.toggles = out.toggles ?? app.toggles;
         });
       }

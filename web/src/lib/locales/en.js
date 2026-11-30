@@ -184,7 +184,7 @@ export default {
   'finish.denoise.now': 'Noise reduction now: colour {colour}, fine grain {fine}.',
 
   'compare.title': 'Automatic corrections',
-  'compare.lede': 'Drag the divider to compare. <em>Before</em> is the photo as recorded. Click a correction below to turn it off.',
+  'compare.lede': 'Drag the divider to compare. <em>Before</em> is about what the camera would have made of it. Click a correction below to turn it off.',
   'compare.before': 'Before',
   'compare.divider': 'Divider between before and after',
   'compare.after': 'After',

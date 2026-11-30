@@ -183,7 +183,7 @@ export default {
   'finish.denoise.now': 'Reducción de ruido ahora: color {colour}, grano fino {fine}.',
 
   'compare.title': 'Correcciones automáticas',
-  'compare.lede': 'Arrastra el divisor para comparar. <em>Antes</em> es la foto tal como se grabó. Pulsa una corrección de abajo para apagarla.',
+  'compare.lede': 'Arrastra el divisor para comparar. <em>Antes</em> es, más o menos, lo que habría hecho la cámara. Pulsa una corrección de abajo para apagarla.',
   'compare.divider': 'Separador entre el antes y el después',
   'compare.before': 'Antes',
   'compare.after': 'Después',

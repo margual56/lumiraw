@@ -703,6 +703,10 @@ fn finish(mut rgb: Image, settings: &Settings, window: Window, range: Range, rep
     rgb
 }
 
+/// How much a camera brightens what its sensor recorded in its own pictures, in
+/// stops; measured on two Sony bodies, which agree.
+const CAMERA_EV: f32 = 2.0;
+
 impl Development {
     /// The same frame with every automatic correction switched off.
     pub fn baseline(&mut self, settings: &Settings, long_edge: Option<usize>) -> Image {
@@ -720,6 +724,12 @@ impl Development {
                 _ => false,
             };
             flat.enabled.insert(key.to_string(), if keep { settings.on(key) } else { false });
+        }
+        // As the camera showed it: with its own brightening of what the sensor
+        // recorded, and a merge, which is kept in its darkest frame's light, in
+        // its reference frame's.
+        if !flat.on("exposure") {
+            flat.exposure_bias += CAMERA_EV + self.profile.kept_above_stops;
         }
         let lut = crate::lut::generation();
         if let Some((s, edge, g, img)) = &self.baseline {
@@ -1040,6 +1050,21 @@ mod tests {
         let (cropped, uncropped) = (gain(true), gain(false));
         assert!((cropped - uncropped).abs() < 0.25,
                 "the empty corners moved the exposure from {cropped} to {uncropped} EV");
+    }
+
+    /// A merge is kept in its darkest frame's light, and its "before" is in its
+    /// reference frame's: as bright as that frame's alone.
+    #[test]
+    fn the_before_of_a_merge_is_as_bright_as_its_reference() {
+        let one = development().baseline(&Settings::default(), Some(64));
+        let mut dim = development().linear.clone();
+        dim.scale(0.125);
+        let meta = Meta { bracket_stops: 6.0, kept_above_stops: 3.0, ..Meta::default() };
+        let mut merged = Development::from_frame("merge", dim, meta, Vec::new(), None);
+        let of_merge = merged.baseline(&Settings::default(), Some(64));
+        let light = |img: &Image| kit::luminance(img).d.iter().sum::<f32>();
+        let ratio = light(&of_merge) / light(&one);
+        assert!((ratio - 1.0).abs() < 0.1, "{ratio}");
     }
 
     /// The same of the HDR preview, which is kept on its own.

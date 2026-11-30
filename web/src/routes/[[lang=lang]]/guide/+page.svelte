@@ -66,8 +66,8 @@
       <tr><td>Una web propia</td><td>WebP</td>
         <td>Más ligero que un JPEG de la misma calidad.</td></tr>
       <tr><td>Imprenta o archivo</td><td>TIFF o PNG</td>
-        <td>Sin pérdida. El TIFF es de 8 bits.</td></tr>
-      <tr><td>Pantallas HDR</td><td>JPEG, con HDR marcado</td>
+        <td>Sin pérdida. El TIFF es de 8 bits, o de 32 en coma flotante con HDR.</td></tr>
+      <tr><td>Pantallas HDR</td><td>JPEG, con HDR activado</td>
         <td>Las luces brillan más que el blanco donde la pantalla puede, y el mismo archivo se
           ve como una foto normal en las demás.</td></tr>
     </tbody>
@@ -172,8 +172,8 @@
       <tr><td>Your own website</td><td>WebP</td>
         <td>Smaller than a JPEG of the same quality.</td></tr>
       <tr><td>Printing or archiving</td><td>TIFF or PNG</td>
-        <td>Lossless. The TIFF is 8-bit.</td></tr>
-      <tr><td>HDR screens</td><td>JPEG, with HDR ticked</td>
+        <td>Lossless. The TIFF is 8-bit, or 32-bit float in HDR.</td></tr>
+      <tr><td>HDR screens</td><td>JPEG, with HDR on</td>
         <td>Highlights shine past white where the screen can, and the same file is an ordinary
           picture everywhere else.</td></tr>
     </tbody>

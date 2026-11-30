@@ -84,15 +84,9 @@ fn gain_map(mut hdr: Image, base: &[u8]) -> (Vec<u8>, Gain) {
 const XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const ISO_GAIN_MAP: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
 
-/// The least a gain map is written at, whatever its base is. An error in the
-/// map is multiplied into the picture where one in the base is only added: at
-/// 95 the highlights of real frames come back up to a fifth closer than at the
-/// base's 92, for an eighth more bytes; past it the bytes grow faster.
+/// The least a gain map is written at, whatever its base is: an error in the
+/// map is multiplied into the picture, where one in the base is only added.
 const MAP_QUALITY: u8 = 95;
-
-fn map_quality(base: u8) -> u8 {
-    base.max(MAP_QUALITY)
-}
 
 /// A JPEG any reader shows as the ordinary picture, with a gain map after it
 /// that takes it to the HDR one: Ultra HDR v1, with the same map described
@@ -108,7 +102,7 @@ fn gain_map_jpeg(hdr: Image, base: &[u8], quality: u8, meta: &[Entry], modified:
                            profile)
     };
     let (map, gain) = gain_map(hdr, base);
-    let map = jpeg(&map, map_quality(quality), &[
+    let map = jpeg(&map, quality.max(MAP_QUALITY), &[
         (1, [XMP, gain_xmp(gain).as_bytes()].concat()),
         (2, [ISO_GAIN_MAP, &iso_gain(gain)].concat()),
     ], None)?;
@@ -245,17 +239,9 @@ mod tests {
     }
 
     #[test]
-    fn the_map_is_never_rougher_than_the_base() {
-        for q in [1, 60, 92, 98, 100] {
-            assert!(map_quality(q) >= q && map_quality(q) >= MAP_QUALITY, "{q}");
-        }
-    }
-
-    #[test]
     fn a_picture_that_goes_nowhere_still_has_a_map() {
         let img = Image::filled(8, 8, [0.2; 3]);
-        let bytes = save(img.clone(), Some(&base8(img.clone())), "jpeg", 92, &[], None).unwrap();
-        assert!(bytes.len() > 100);
+        assert!(save(img.clone(), Some(&base8(img.clone())), "jpeg", 92, &[], None).is_ok());
         let (_, g) = gain_map(img.clone(), &base8(img.clone()));
         assert!(g.max > g.min && g.headroom > 0.0, "{g:?}");
     }

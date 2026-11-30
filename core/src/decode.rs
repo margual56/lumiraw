@@ -51,30 +51,15 @@ pub struct Decoded {
     pub saturation: Vec<u8>,
 }
 
-/// The network and a progress callback for `decode_with`'s deep noise reduction.
+/// The network and a progress callback for `decode`'s deep noise reduction.
 pub struct Denoiser<'a> {
     pub net: &'a critic::graph::Graph,
     pub progress: &'a mut dyn FnMut(f32),
 }
 
-pub fn decode(bytes: &[u8]) -> Result<Decoded, DecodeError> {
-    decode_with(bytes, None)
-}
-
-/// `decode`, with the mosaic cleaned by `denoiser` first when there is one
-/// (Bayer sensors only; see `denoise`).
-pub fn decode_with(bytes: &[u8], denoiser: Option<Denoiser>) -> Result<Decoded, DecodeError> {
-    decode_inner(bytes, denoiser, false)
-}
-
-/// `decode`, keeping how near every pixel came to clipping (`Decoded::saturation`).
-pub fn decode_with_saturation(bytes: &[u8], denoiser: Option<Denoiser>)
-                              -> Result<Decoded, DecodeError> {
-    decode_inner(bytes, denoiser, true)
-}
-
-fn decode_inner(bytes: &[u8], denoiser: Option<Denoiser>, keep_saturation: bool)
-                -> Result<Decoded, DecodeError> {
+/// Read a raw, its mosaic cleaned by `denoiser` first when there is one (Bayer
+/// sensors only; see `denoise`).
+pub fn decode(bytes: &[u8], denoiser: Option<Denoiser>) -> Result<Decoded, DecodeError> {
     let raw = raw::load(bytes)?;
 
     let mut meta = read_exif(bytes);
@@ -90,7 +75,7 @@ fn decode_inner(bytes: &[u8], denoiser: Option<Denoiser>, keep_saturation: bool)
     meta.lens_identified = identified_lens(bytes)
         .filter(|(_, lens)| !crate::lensdb::specs_differ(lens, &meta.lens_model));
     meta.focus_m = sony_focus_distance(bytes, &meta);
-    Ok(develop_raw(&raw, meta, denoiser, keep_saturation))
+    Ok(develop_raw(&raw, meta, denoiser))
 }
 
 /// The lens rawler finds from the maker's lens number.
@@ -166,8 +151,7 @@ fn embedded_lens(bytes: &[u8], make: &str) -> Option<crate::lensdb::Embedded> {
 
 /// Sensor values to linear sRGB: levels, (noise reduction,) white balance,
 /// demosaic, highlight reconstruction, colour matrix, orientation.
-fn develop_raw(raw: &raw::Raw, meta: Meta, denoiser: Option<Denoiser>,
-               keep_saturation: bool) -> Decoded {
+fn develop_raw(raw: &raw::Raw, meta: Meta, denoiser: Option<Denoiser>) -> Decoded {
     // Black/white levels + camera white balance.
     // dcraw normalises the multipliers by the largest one, so no channel can
     // clip further than the raw already did.
@@ -217,14 +201,10 @@ fn develop_raw(raw: &raw::Raw, meta: Meta, denoiser: Option<Denoiser>,
     };
     // Each channel's ceiling is where the white balance put it, and is only
     // known here, before reconstruction fills it in and the matrix mixes it.
-    let saturation = if keep_saturation {
-        cam.px().iter().map(|p| {
-            let full = (0..3).map(|c| p[c] / wb[c].max(1e-6)).fold(0.0f32, f32::max);
-            (full.clamp(0.0, 1.0) * 255.0).round() as u8
-        }).collect()
-    } else {
-        Vec::new()
-    };
+    let saturation = cam.px().iter().map(|p| {
+        let full = (0..3).map(|c| p[c] / wb[c].max(1e-6)).fold(0.0f32, f32::max);
+        (full.clamp(0.0, 1.0) * 255.0).round() as u8
+    }).collect();
     reconstruct_highlights(&mut cam, &wb);
 
     // Camera RGB to linear sRGB, unclamped except that a pixel with no light
@@ -1228,7 +1208,7 @@ mod tests {
         }
         let raw = raw::Raw::synthetic(w, h, data, raw::Layout::Linear, wb, vec![(6504.0, d65)],
                                       64.0, 4095.0);
-        let out = develop_raw(&raw, Meta::default(), None, false).img;
+        let out = develop_raw(&raw, Meta::default(), None).img;
         let g = &out.d[0..3];
         let cast = g.iter().cloned().fold(0.0f32, f32::max) / g.iter().cloned().fold(f32::MAX, f32::min).max(1e-6);
         assert!(cast < 1.02, "a grey card came out tinted: {g:?}");

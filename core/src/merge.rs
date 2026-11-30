@@ -18,7 +18,7 @@ pub struct Frame {
 
 impl Frame {
     pub fn open(name: &str, bytes: &[u8]) -> Result<Frame, decode::DecodeError> {
-        let decoded = decode::decode_with_saturation(bytes, None)?;
+        let decoded = decode::decode(bytes, None)?;
         Ok(Frame { name: name.to_string(), linear: decoded.img, meta: decoded.meta,
                    exif: decode::collect_exif(bytes), saturation: decoded.saturation })
     }
@@ -299,13 +299,18 @@ const GHOST_PROBE_SIGMAS: f32 = 10.0;
 // No threshold goes below this, whatever the arithmetic says: see
 // `ghost_tolerance`.
 const GHOST_FLOOR_EV: f32 = 0.25;
-/// The neighbourhood two frames are compared over (a box's radius, at half
-/// size, one pixel for this many across), how far apart in stops they may be there before one is put down to
-/// something else and where it no longer counts at all, and how much of the
-/// neighbourhood may be clipped before its light is only a lower bound.
+/// The box two frames are compared over, at half size: its radius is one
+/// pixel for every this many across.
 const AGREE_ACROSS: usize = 1500;
+/// How far apart, in stops, two frames may be there: from the first a frame
+/// counts for less, and at the second for nothing.
 const AGREE_EV: (f32, f32) = (0.5, 1.0);
-const AGREE_CLIP: f32 = 0.02;
+/// Both are cut off at this share of the lower of their ceilings.
+const AGREE_CAP: f32 = 0.8;
+/// Under this a frame is taken to have been looking at something else.
+const AGREE_ASIDE: f32 = 0.5;
+/// The least of the reference's noise a brighter frame is taken to have.
+const AGREE_LEAST: f32 = 0.25;
 /// What not agreeing costs a frame as the last resort for a pixel.
 const GHOST_LAST: f32 = 4.0;
 // Less of the frame than this disagreeing is not a moving subject, it is the
@@ -531,25 +536,37 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
     let mut fallback = vec![0f32; n * 3];
     let mut fallback_score = vec![f32::MIN; n];
 
-    // Where each frame was looking at what the reference was, unless movement
-    // is to be let through.
-    let blurred: Option<Vec<Blurred>> = (options.deghost != Some(0.0))
-        .then(|| frames.iter().map(Blurred::of).collect());
+    // Zero lets movement through.
+    let deghosting = options.deghost != Some(0.0);
+
+    // The reference, and the frames given the least light, which clip last: where
+    // one of these is clipped, the light was at least its ceiling, and a frame
+    // that read less was not looking at the same thing.
+    let dimmest = scale.iter().cloned().fold(0.0f32, f32::max);
+    let mut last_to_clip: Vec<(usize, Option<Vec<bool>>)> = Vec::new();
+    // Where some frame was not looking at what the reference was, at half size.
+    let mut aside: Vec<bool> = Vec::new();
+    let mut capped = None;
 
     for (j, frame) in frames.iter().enumerate() {
         let warp = warps[j];
         let src_px = frame.linear.px();
-        let agrees = blurred.as_ref().filter(|_| j != reference)
-            .map(|b| b[reference].agreement(&b[j], &warp, scale[j], (w, h)));
+        let agrees = (deghosting && j != reference)
+            .then(|| agreement(&frames[reference], frame, &warp, scale[j], &mut capped));
+        if let Some(a) = &agrees {
+            aside.resize(a.d.len(), false);
+            for (seen, v) in aside.iter_mut().zip(&a.d) {
+                *seen |= *v < AGREE_ASIDE;
+            }
+        }
         for y in 0..h {
             for x in 0..w {
                 let Some((sx, sy)) = warp.source(x, y, w, h) else { continue };
                 let dst = (y * w + x) * 3;
                 let px = src_px[sy * w + sx];
                 let level = px[0].max(px[1]).max(px[2]);
-                let agree = agrees.as_ref().map_or(1.0, |a| a.at((x / 2).min(a.w - 1),
-                                                                 (y / 2).min(a.h - 1)));
-                let here = signal(level) * snr[j] * agree;
+                let agree = agreed_at(&agrees, x, y);
+                let here = signal(level) * counts_for(snr[j], snr[reference], agree);
                 if here > 0.0 {
                     let room = frame.headroom_at(sy * w + sx, px);
                     for c in 0..3 {
@@ -574,14 +591,11 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
                 }
             }
         }
+        if scale[j] >= SAME_EXPOSURE * dimmest || j == reference {
+            last_to_clip.push((j, agrees.map(|a| a.d.iter().map(|v| *v >= AGREE_ASIDE).collect())));
+        }
     }
-
-    // The frames given the least light, which clip last: where one of these is
-    // clipped, the light was at least its ceiling, and a frame that read less
-    // was not looking at the same thing.
-    let dimmest = scale.iter().cloned().fold(0.0f32, f32::max);
-    let last_to_clip: Vec<usize> =
-        (0..frames.len()).filter(|j| scale[*j] >= SAME_EXPOSURE * dimmest).collect();
+    drop(capped);
 
     let mut out = Image::new(w, h);
     let mut uncovered = 0usize;
@@ -612,10 +626,16 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
             }
         }
     }
+    let (half_w, half_h) = ((w / 2).max(1), (h / 2).max(1));
     for (i, px) in out.px_mut().iter_mut().enumerate() {
-        let floor = last_to_clip.iter().filter_map(|j| {
+        let (x, y) = (i % w, i / w);
+        let floor = last_to_clip.iter().filter_map(|(j, agrees)| {
             let frame = &frames[*j];
-            let (sx, sy) = warps[*j].source(i % w, i / w, w, h)?;
+            let (sx, sy) = warps[*j].source(x, y, w, h)?;
+            let half = (y / 2).min(half_h - 1) * half_w + (x / 2).min(half_w - 1);
+            if agrees.as_ref().is_some_and(|a| !a[half]) {
+                return None;
+            }
             let at = sy * w + sx;
             let seen = frame.linear.px()[at];
             // Its least channel: the only one sure to be no more than the
@@ -627,11 +647,13 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
             *px = px.map(|v| v.max(floor));
         }
     }
+    drop(last_to_clip);
     notes.uncovered = uncovered as f32 / n as f32;
 
     // What the sensor's own noise looks like in this frame, which is what the
     // deghosting threshold is denominated in.
     let k = shot_noise_constant(&frames[reference].linear);
+    let moved = Moved { half_w: (w / 2).max(1), half_h: (h / 2).max(1), aside };
     let sigmas = match options.deghost {
         // The control, mapped onto the thing it was always trying to say.
         Some(amount) if amount <= 0.0 => None,
@@ -642,7 +664,8 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
         // Or measure it. Count what disagrees by more than noise can account
         // for, and let that decide whether there is anything to remove.
         None => {
-            let moving = probe_movement(&out, frames, &scale, &notes.shifts, reference, k);
+            let moving = moved.measure(&mut out, frames, &scale, &notes.shifts, reference,
+                                       k, GHOST_PROBE_SIGMAS, false);
             // Carried as a percentage, because that is the unit the sentence
             // written about it reads in, the way the other findings carry
             // stops.
@@ -662,7 +685,10 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
     if let Some(sigmas) = sigmas {
         notes.deghost_used = ((GHOST_LOOSE_SIGMAS - sigmas)
             / (GHOST_LOOSE_SIGMAS - GHOST_TIGHT_SIGMAS)).clamp(0.0, 1.0);
-        notes.ghosted = deghost(&mut out, frames, &scale, &notes.shifts, reference, k, sigmas);
+        notes.ghosted = moved.measure(&mut out, frames, &scale, &notes.shifts, reference,
+                                      k, sigmas, true);
+    } else {
+        notes.ghosted = moved.set_aside();
     }
 
     // Handed on in the darkest frame's light, so that 1 is its ceiling, as in
@@ -715,61 +741,89 @@ fn visit(frames: &[Frame], shifts: &[(i32, i32)], reference: usize, scale: &[f32
     }
 }
 
+/// What a frame worth `own` counts for where it agrees with the reference, worth
+/// `reference`, by `agree`. Being given more light counts for less the more it is
+/// doubted, and at `AGREE_ASIDE` for nothing: however wide the bracket is, a
+/// frame in doubt does not outvote the reference.
+fn counts_for(own: f32, reference: f32, agree: f32) -> f32 {
+    if agree >= 1.0 {
+        return own;
+    }
+    let advantage = (own / reference).max(1.0);
+    own / advantage * advantage.powf(kit::smoothstep(AGREE_ASIDE, 1.0, agree)) * agree.powi(4)
+}
+
+/// How far a frame agrees with the reference at a pixel, if it was asked to.
+fn agreed_at(agrees: &Option<kit::Plane>, x: usize, y: usize) -> f32 {
+    agrees.as_ref().map_or(1.0, |a| a.at((x / 2).min(a.w - 1), (y / 2).min(a.h - 1)))
+}
+
 /// The radius for a frame `w` pixels across at half size.
 fn agree_radius(w: usize) -> usize {
     (w / AGREE_ACROSS).min(4)
 }
 
-/// A frame's light at half size, a little blurred so that its noise averages
-/// out, and how much of each neighbourhood was clipped.
-struct Blurred {
-    light: kit::Plane,
-    clip: kit::Plane,
+/// A frame's light at half size, given `scale` to the reference's and cut off at
+/// `cap`, a little blurred so that its noise averages out. Two frames cut off at
+/// the lower of their ceilings read a lamp both of them hold, or one of them
+/// clipped, alike, so that clipping is no disagreement.
+fn capped_light(frame: &Frame, scale: f32, cap: f32) -> kit::Plane {
+    let img = &frame.linear;
+    let mut light = kit::Plane::new((img.w / 2).max(1), (img.h / 2).max(1));
+    for y in 0..light.h {
+        for x in 0..light.w {
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let at = (2 * y + dy).min(img.h - 1) * img.w + (2 * x + dx).min(img.w - 1);
+                let px = img.px()[at];
+                light.d[y * light.w + x] += 0.25 * if frame.fullness(at, px) >= TRUSTED_HIGH {
+                    cap
+                } else {
+                    (px[0].max(px[1]).max(px[2]).max(0.0) * scale).min(cap)
+                };
+            }
+        }
+    }
+    kit::box_blur(&light, agree_radius(light.w))
 }
 
-impl Blurred {
-    fn of(frame: &Frame) -> Blurred {
-        let img = &frame.linear;
-        let (w, h) = ((img.w / 2).max(1), (img.h / 2).max(1));
-        let (mut light, mut clip) = (kit::Plane::new(w, h), kit::Plane::new(w, h));
-        for y in 0..h {
-            for x in 0..w {
-                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    let at = (2 * y + dy).min(img.h - 1) * img.w + (2 * x + dx).min(img.w - 1);
-                    let px = img.px()[at];
-                    light.d[y * w + x] += 0.25 * px[0].max(px[1]).max(px[2]).max(0.0);
-                    if frame.fullness(at, px) >= TRUSTED_HIGH {
-                        clip.d[y * w + x] += 0.25;
-                    }
-                }
-            }
-        }
-        Blurred { light: kit::box_blur(&light, agree_radius(w)), clip: kit::box_blur(&clip, agree_radius(w)) }
+/// How far `other`, given `scale` to the light of the reference and placed by
+/// `warp`, was looking at the same thing, 0..1, at half size.
+/// `capped` keeps the reference's light for the next frame with the same ceiling.
+fn agreement(reference: &Frame, other: &Frame, warp: &Warp, scale: f32,
+             capped: &mut Option<(f32, kit::Plane)>) -> kit::Plane {
+    let (w, h) = (reference.linear.w, reference.linear.h);
+    let cap = AGREE_CAP * scale.min(1.0);
+    if capped.as_ref().is_none_or(|(at, _)| *at != cap) {
+        // The one before it goes before the new one is made.
+        *capped = None;
+        *capped = Some((cap, capped_light(reference, 1.0, cap)));
     }
-
-    /// How far `other`, given `scale` to the light of this one, the reference,
-    /// and placed by `warp`, was looking at the same thing, 0..1. A reading
-    /// with clipping in it says the light was at least that, and one in the
-    /// noise at most that, so neither is at odds with every other one.
-    fn agreement(&self, other: &Blurred, warp: &Warp, scale: f32, (w, h): (usize, usize))
-                 -> kit::Plane {
-        let mut out = kit::Plane::new(self.light.w, self.light.h);
-        for y in 0..out.h {
-            for x in 0..out.w {
-                let Some((sx, sy)) = warp.source((2 * x).min(w - 1), (2 * y).min(h - 1), w, h)
-                    else { continue };
-                let i = y * out.w + x;
-                let k = (sy / 2).min(out.h - 1) * out.w + (sx / 2).min(out.w - 1);
-                let stops = |v: f32| (v + NOISE_FLOOR).log2();
-                let over = stops(other.light.d[k] * scale) - stops(self.light.d[i]);
-                let odds = if over > 0.0 && self.clip.d[i] > AGREE_CLIP
-                    || over < 0.0 && other.clip.d[k] > AGREE_CLIP { 0.0 } else { over.abs() };
-                out.d[i] = 1.0 - kit::smoothstep(AGREE_EV.0, AGREE_EV.1, odds);
+    let mine = &capped.as_ref().unwrap().1;
+    let theirs = capped_light(other, scale, cap);
+    let mut out = kit::Plane::new(mine.w, mine.h);
+    let noise = NOISE_FLOOR * scale.clamp(AGREE_LEAST, 1.0);
+    for y in 0..out.h {
+        for x in 0..out.w {
+            let i = y * out.w + x;
+            let Some((sx, sy)) = warp.source((2 * x).min(w - 1), (2 * y).min(h - 1), w, h) else {
+                // Not in the frame, which is not looking at something else.
+                out.d[i] = 1.0;
+                continue;
+            };
+            let k = (sy / 2).min(out.h - 1) * out.w + (sx / 2).min(out.w - 1);
+            let (a, b) = (theirs.d[k] + noise, mine.d[i] + noise);
+            // Most agree by far, which needs no logarithm to tell.
+            if a < 1.41 * b && b < 1.41 * a {
+                out.d[i] = 1.0;
+                continue;
             }
+            let odds = (a.log2() - b.log2()).abs();
+            out.d[i] = 1.0 - kit::smoothstep(AGREE_EV.0, AGREE_EV.1, odds);
         }
-        // Handed over gradually, rather than along the edge of a patch.
-        kit::box_blur(&out, agree_radius(out.w))
     }
+    drop(theirs);
+    // Handed over gradually, rather than along the edge of a patch.
+    kit::box_blur(&out, agree_radius(out.w))
 }
 
 /// How far apart two readings of the same pixel are, in stops.
@@ -779,38 +833,42 @@ fn disagreement(mine: [f32; 3], theirs: [f32; 3]) -> f32 {
     (a / b).log2().abs()
 }
 
-/// What share of the arbitrable frame disagrees by more than noise explains,
-/// without changing anything.
-fn probe_movement(out: &Image, frames: &[Frame], scale: &[f32], shifts: &[(i32, i32)],
-                  reference: usize, k: f32) -> f32 {
-    let mut moved = 0usize;
-    let mut looked = 0usize;
-    visit(frames, shifts, reference, scale, out.w, out.h, |dst, level, mine| {
-        looked += 1;
-        let theirs = [out.d[dst], out.d[dst + 1], out.d[dst + 2]];
-        if disagreement(mine, theirs) > ghost_tolerance(level, k, GHOST_PROBE_SIGMAS) {
-            moved += 1;
-        }
-    });
-    if looked == 0 { 0.0 } else { moved as f32 / looked as f32 }
+/// Where something moved: what the frames' agreement set aside, at half size.
+struct Moved {
+    half_w: usize,
+    half_h: usize,
+    aside: Vec<bool>,
 }
 
-/// Replace pixels where the frames disagree about the scene with the reference
-/// frame's own reading.
-fn deghost(out: &mut Image, frames: &[Frame], scale: &[f32], shifts: &[(i32, i32)],
-           reference: usize, k: f32, sigmas: f32) -> f32 {
-    let (w, h) = (out.w, out.h);
-    let mut moved = 0usize;
-    visit(frames, shifts, reference, scale, w, h, |dst, level, mine| {
-        let theirs = [out.d[dst], out.d[dst + 1], out.d[dst + 2]];
-        if disagreement(mine, theirs) > ghost_tolerance(level, k, sigmas) {
-            moved += 1;
-            for c in 0..3 {
-                out.d[dst + c] = mine[c];
+impl Moved {
+    fn at(&self, x: usize, y: usize) -> bool {
+        let i = (y / 2).min(self.half_h - 1) * self.half_w + (x / 2).min(self.half_w - 1);
+        self.aside.get(i).copied().unwrap_or(false)
+    }
+
+    /// The share of the frame that is.
+    fn set_aside(&self) -> f32 {
+        self.aside.iter().filter(|a| **a).count() as f32 / self.aside.len().max(1) as f32
+    }
+
+    /// That share, with the pixels of the merge further from the reference's own
+    /// reading than noise explains, by `sigmas`; given that reading if `replace`.
+    #[allow(clippy::too_many_arguments)]
+    fn measure(&self, out: &mut Image, frames: &[Frame], scale: &[f32], shifts: &[(i32, i32)],
+               reference: usize, k: f32, sigmas: f32, replace: bool) -> f32 {
+        let (w, h) = (out.w, out.h);
+        let mut more = 0usize;
+        visit(frames, shifts, reference, scale, w, h, |dst, level, mine| {
+            let theirs = [out.d[dst], out.d[dst + 1], out.d[dst + 2]];
+            if disagreement(mine, theirs) > ghost_tolerance(level, k, sigmas) {
+                more += usize::from(!self.at(dst / 3 % w, dst / 3 / w));
+                if replace {
+                    out.d[dst..dst + 3].copy_from_slice(&mine);
+                }
             }
-        }
-    });
-    moved as f32 / (w * h) as f32
+        });
+        self.set_aside() + more as f32 / (w * h) as f32
+    }
 }
 
 
@@ -1196,8 +1254,10 @@ fn fit_turn(found: &[(f32, f32, f32, f32)], w: f32, h: f32) -> (Option<Warp>, Ve
     if all.0.is_none() {
         return all;
     }
-    let some = fit_from(found, agreeing(found), w, h);
-    if some.0.is_some() && kept(&some) > kept(&all) { some } else { all }
+    match agreeing(found).map(|keep| fit_from(found, keep, w, h)) {
+        Some(some) if some.0.is_some() && kept(&some) > kept(&all) => some,
+        _ => all,
+    }
 }
 
 fn fit_from(found: &[(f32, f32, f32, f32)], mut keep: Vec<bool>, w: f32, h: f32)
@@ -1222,13 +1282,11 @@ fn fit_from(found: &[(f32, f32, f32, f32)], mut keep: Vec<bool>, w: f32, h: f32)
     (None, keep)
 }
 
-/// The most tiles that tell the same story: each pair of them is a turn, a
-/// scale and a shift, and the pair that most of the others go along with has
-/// the best claim. Without this the tiles are all fitted at once, and one wild
-/// one out on its own pulls the fit so far that it is the good ones that look
-/// out of line.
-fn agreeing(found: &[(f32, f32, f32, f32)]) -> Vec<bool> {
-    let mut best: (usize, f32, Vec<bool>) = (0, f32::MAX, vec![true; found.len()]);
+/// The largest set of tiles that agree on one map, if it is large enough: each
+/// pair of tiles gives a turn, a scale and a shift, and the pair most of the
+/// others go along with wins.
+fn agreeing(found: &[(f32, f32, f32, f32)]) -> Option<Vec<bool>> {
+    let mut best: (usize, f32, Vec<bool>) = (0, f32::MAX, Vec::new());
     for (i, a) in found.iter().enumerate() {
         for b in &found[i + 1..] {
             // As complex numbers: `turn` carries a → b where it was to where
@@ -1254,7 +1312,7 @@ fn agreeing(found: &[(f32, f32, f32, f32)]) -> Vec<bool> {
             }
         }
     }
-    if best.0 < MIN_TILES { vec![true; found.len()] } else { best.2 }
+    (best.0 >= MIN_TILES).then_some(best.2)
 }
 
 /// Whether a fitted map is something a hand holding a camera could have done:
@@ -2118,6 +2176,35 @@ mod tests {
                 "the merge decided to remove nothing without saying so");
         assert_eq!(notes.ghosted, 0.0, "the merge was substituted into on a static scene");
         assert_eq!(notes.deghost_used, 0.0);
+    }
+
+    /// A doubted frame never outvotes the reference, however much more light it
+    /// was given, and a trusted one counts in full.
+    #[test]
+    fn a_frame_in_doubt_does_not_outvote_the_reference() {
+        for stops in [1.0f32, 4.0, 8.0, 12.0] {
+            let own = stops.exp2();
+            assert_eq!(counts_for(own, 1.0, 1.0), own);
+            assert!(counts_for(own, 1.0, AGREE_ASIDE) < 0.1, "{stops} stops");
+            let mut last = 0.0;
+            for i in 0..=100 {
+                let now = counts_for(own, 1.0, i as f32 / 100.0);
+                assert!(now >= last, "counts for less the more it agrees");
+                last = now;
+            }
+        }
+        // A dimmer frame than the reference has no advantage to lose.
+        assert!(counts_for(0.25, 1.0, 0.99) <= 0.25);
+    }
+
+    /// A frame that moved does not cover the reference's edges, where it cannot
+    /// have been looking at something else.
+    #[test]
+    fn an_edge_a_frame_does_not_cover_is_not_movement() {
+        let (_, notes) = merge(&bracket((9, 6)), Options { align: true, deghost: None }).unwrap();
+        assert!(notes.shifts.iter().any(|s| *s != (0, 0)), "the frames did not move");
+        // The objects' own edges, at half size, are all that is left.
+        assert!(measured(&notes) < 0.02, "{:?}", notes.findings);
     }
 
     /// And the other half: something that did move still gets caught.

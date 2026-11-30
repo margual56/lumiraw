@@ -214,6 +214,7 @@ const space = $derived.by(() => {
 });
 export const exportSpace = () => space;
 export const exportsHdr = () => space === 'hdr';
+export const exportsCmyk = () => space.startsWith('cmyk');
 // What will be written in HDR is previewed in HDR, but for a proof: print has no
 // HDR. The steps that show it key their pictures on it; framing does not.
 const hdrPreview = $derived(space === 'hdr' && !proof);
@@ -224,7 +225,6 @@ export const shownKey = () => view + hdrTag;
 export const shownKeyOf = (settings) => keyOf(settings) + proofTag + hdrTag;
 /** Whether a merge made now will be written in HDR. */
 export const mergesHdr = () => app.colour.mergeSpace === 'hdr';
-export const exportsCmyk = () => space.startsWith('cmyk');
 
 /** Whether a settings key is for settings nobody has touched. */
 export const isBlank = (k) => k === keyOf(defaultSettings());

@@ -204,6 +204,42 @@ fn kelvin(i: &Illuminant) -> Option<f32> {
     })
 }
 
+/// What a DNG adds to the black level of every column and of every row of its
+/// active area, or nothing.
+fn black_deltas(bytes: &[u8]) -> [Vec<f32>; 2] {
+    use rawler::formats::tiff::{reader::TiffReader, GenericTiffReader};
+    use rawler::tags::DngTag;
+    let tiff = GenericTiffReader::new_with_buffer(bytes, 0, 0, None).ok();
+    [DngTag::BlackLevelDeltaH, DngTag::BlackLevelDeltaV].map(|tag| {
+        let read = || {
+            let value = &tiff.as_ref()?.find_first_ifd_with_tag(tag)?.get_entry(tag)?.value;
+            (0..value.count()).map(|i| value.get_f32(i).ok().flatten()).collect::<Option<Vec<f32>>>()
+        };
+        read().unwrap_or_default()
+    })
+}
+
+/// Take the deltas out of the sensor's values, all but their average, which is
+/// returned for the caller to add to the black level.
+fn take_black_deltas(data: &mut [f32], row: usize, cpp: usize, (x0, y0): (usize, usize),
+                     [across, down]: &[Vec<f32>; 2]) -> f32 {
+    if across.is_empty() && down.is_empty() {
+        return 0.0;
+    }
+    let (mean_across, mean_down) = (kit::mean(across), kit::mean(down));
+    // What is outside the active area is not developed.
+    let off = |v: &[f32], mean: f32, i: usize, from: usize| {
+        i.checked_sub(from).and_then(|i| v.get(i)).map_or(0.0, |d| d - mean)
+    };
+    for (y, line) in data.chunks_exact_mut(row).enumerate() {
+        let dy = off(down, mean_down, y, y0);
+        for (x, v) in line.iter_mut().enumerate() {
+            *v -= dy + off(across, mean_across, x / cpp, x0);
+        }
+    }
+    mean_across + mean_down
+}
+
 pub fn load(bytes: &[u8]) -> Result<Raw, DecodeError> {
     let source = RawSource::new_from_slice(bytes);
     let raw = rawler::decode(&source, &RawDecodeParams::default()).map_err(|e| match e {
@@ -247,10 +283,13 @@ pub fn load(bytes: &[u8]) -> Result<Raw, DecodeError> {
         }
     };
 
-    let data: Vec<f32> = match &raw.data {
+    let mut data: Vec<f32> = match &raw.data {
         RawImageData::Integer(v) => v.iter().map(|x| *x as f32).collect(),
         RawImageData::Float(v) => v.clone(),
     };
+    let origin = raw.active_area.map_or((0, 0), |r| (r.p.x, r.p.y));
+    let lifted = take_black_deltas(&mut data, raw.width * raw.cpp, raw.cpp, origin,
+                                   &black_deltas(bytes));
 
     let mut matrices = Vec::new();
     for (illuminant, flat) in raw.color_matrix.iter() {
@@ -291,14 +330,14 @@ pub fn load(bytes: &[u8]) -> Result<Raw, DecodeError> {
     }
 
     let black = BlackPattern {
-        levels: raw.blacklevel.as_vec(),
+        levels: raw.blacklevel.as_vec().into_iter().map(|b| b + lifted).collect(),
         w: raw.blacklevel.width,
         h: raw.blacklevel.height,
         cpp: raw.blacklevel.cpp,
     };
     let mut white = raw.whitelevel.as_vec();
     if let Layout::Mosaic(_) = layout {
-        let black = raw.blacklevel.as_vec().first().copied().unwrap_or(0.0);
+        let black = black.levels.first().copied().unwrap_or(0.0);
         if let Some(ceiling) = observed_ceiling(&data, raw.width, area, white.first().copied()) {
             let linear_to = black + LINEAR_SHARE * (ceiling - black);
             if linear_to > white.first().copied().unwrap_or(f32::MAX) {
@@ -323,4 +362,34 @@ pub fn load(bytes: &[u8]) -> Result<Raw, DecodeError> {
         black,
         white,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A black level kept as a table, a row each, is taken out of the values as
+    /// any other black level is, whatever is around the active area.
+    #[test]
+    fn a_black_level_by_rows_and_columns_is_taken_out() {
+        let (w, h) = (6, 5);
+        let (across, down) = (vec![0.0, 1.0, -1.0, 0.0], vec![127.0, 128.0, 129.0]);
+        // The active area starts at (1, 1); the light in it is 40 all over.
+        let at = |x: usize, y: usize| {
+            let (dx, dy) = (x.checked_sub(1).and_then(|i| across.get(i)),
+                            y.checked_sub(1).and_then(|i| down.get(i)));
+            40.0 + dx.unwrap_or(&0.0) + dy.unwrap_or(&128.0)
+        };
+        let mut data: Vec<f32> = (0..w * h).map(|i| at(i % w, i / w)).collect();
+        let black = take_black_deltas(&mut data, w, 1, (1, 1), &[across.clone(), down.clone()]);
+        assert!((black - 128.0).abs() < 1e-4, "{black}");
+        for y in 1..4 {
+            for x in 1..5 {
+                assert!((data[y * w + x] - black - 40.0).abs() < 1e-4, "({x}, {y})");
+            }
+        }
+        let before = data.clone();
+        assert_eq!(take_black_deltas(&mut data, w, 1, (1, 1), &[vec![], vec![]]), 0.0);
+        assert_eq!(data, before);
+    }
 }

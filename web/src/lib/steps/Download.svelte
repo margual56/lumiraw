@@ -5,7 +5,7 @@
   import ColourOut from '$lib/components/ColourOut.svelte';
   import Section from '$lib/components/Section.svelte';
   import { app, exportSpace, exportsCmyk, exportsHdr, setSpace } from '$lib/state.svelte.js';
-  import { hdrScreen } from '$lib/hdrscreen.svelte.js';
+  import { MediaQuery } from 'svelte/reactivity';
   import { NAME } from '$lib/brand.js';
   import { t, n, localized } from '$lib/i18n.svelte.js';
   import { lookLabel, formatLabel, stageText, errorText, saveFile } from '$lib/format.js';
@@ -26,12 +26,14 @@
   const webp = typeof document !== 'undefined'
     && document.createElement('canvas').toDataURL('image/webp').startsWith('data:image/webp');
   // CMYK goes into JPEG and TIFF only, HDR into those and 16-bit PNG. The
-  // format chosen is kept as it was
-  // made; while the space rules it out, the first format that can is used.
+  // format chosen is kept as it was made; while the space rules it out, the
+  // first format that can is used.
   const cmyk = $derived(exportsCmyk());
   const hdr = $derived(exportsHdr());
   const formats = $derived((app.info?.formats ?? [])
     .filter((f) => (f.id !== 'webp' || webp) && (!cmyk || f.cmyk) && (!hdr || f.hdr)));
+  // Whether this screen shows what HDR adds: it changes with the window's screen.
+  const screen = new MediaQuery('(dynamic-range: high)');
   const chosen = $derived(formats.some((f) => f.id === format) ? format : formats[0]?.id);
   // The grade is the one thing on this step's picture that is easy to have
   // forgotten, so it is named, when there is one.
@@ -154,7 +156,7 @@
     {#if hdr}
       <p class="hint small">{t(`hdr.in.${chosen}`)}</p>
       {#if app.colour.proof}<p class="hint small">{t('hdr.proofed')}</p>
-      {:else if !hdrScreen()}<p class="hint small">{t('hdr.screen')}</p>{/if}
+      {:else if !screen.current}<p class="hint small">{t('hdr.screen')}</p>{/if}
     {/if}
 
     {#if lossy}

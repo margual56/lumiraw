@@ -42,6 +42,10 @@ pub struct Preset {
     /// has to squeeze: for a merged bracket, which was shot to keep both its
     /// shadows and its highlights.
     pub keep_highlights: bool,
+    /// How much of the shadows' compression `Opening` may take up, 0..1: for a
+    /// merged bracket, which saw into them, but not for a night, which is dark
+    /// on purpose.
+    pub open_shadows: f32,
     /// Where the frame's highlights stop counting for the automatic white
     /// balance: 1, except for a merged bracket (see `profile::tune`).
     pub wb_ceiling: f32,
@@ -69,6 +73,7 @@ impl Default for Preset {
             denoise: true,
             give_back: 0.5,
             keep_highlights: false,
+            open_shadows: 0.0,
             wb_ceiling: 1.0,
             bracket_floor: 0.0,
         }
@@ -111,13 +116,14 @@ pub fn preset_by_name(name: &str) -> Preset {
 
 /// Every automatic correction the user is allowed to switch off, in the order
 /// the pipeline applies them.
-pub const TOGGLES: [(&str, &str, &str, &str); 13] = [
+pub const TOGGLES: [(&str, &str, &str, &str); 14] = [
     ("lens_vignetting", "Vignetting", "Lens", "vignetting"),
     ("lens_distortion", "Distortion", "Lens", "distortion"),
     ("lens_tca", "Chromatic aberration", "Lens", "chromatic aberration"),
     ("white_balance", "White balance", "Colour", "white balance"),
     ("exposure", "Exposure", "Tone", "exposure"),
     ("tone_map", "Local tone mapping", "Tone", "tone mapping"),
+    ("blue", "Blues", "Colour", "blues"),
     ("levels", "Black & white point", "Tone", "levels"),
     ("contrast", "Contrast", "Tone", "contrast"),
     ("vibrance", "Vibrance", "Colour", "vibrance"),
@@ -139,6 +145,10 @@ pub struct Decisions {
     /// The level (log2) the tone map brought a merged bracket's bright areas
     /// to before any shoulder, which each range's is fitted to.
     pub bright: Option<f32>,
+    /// How an HDR picture lets go of the compression; see `Release`.
+    pub release: Release,
+    /// How a merged bracket's shadows are opened; see `Opening`.
+    pub opening: Opening,
     /// Black and white point, when levels were applied.
     pub levels: Option<(f32, f32)>,
     /// The contrast curve's amount and pivot.
@@ -157,7 +167,8 @@ pub struct Decisions {
 
 impl Default for Decisions {
     fn default() -> Self {
-        Decisions { wb: None, exposure: 1.0, tone: (1.0, 0.0), bright: None, levels: None,
+        Decisions { wb: None, exposure: 1.0, tone: (1.0, 0.0), bright: None, release: Release::default(),
+                    opening: Opening::default(), levels: None,
                     contrast: (0.0, 0.5), vibrance: 1.0, air: None, held_back: 0.0,
                     lift: (0.0, 0.0, 0.0) }
     }
@@ -644,9 +655,6 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
 
     // Anchor on the 55th percentile of the base layer, every 4th pixel.
     let mut lift = 0.0;
-    // The brightest large-scale light (log2, before compression) a merged
-    // bracket's shoulder is fitted to.
-    let mut bright = None;
     let anchor = if frozen {
         d.tone.1
     } else {
@@ -658,9 +666,9 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
             }
         }
         let q = kit::percentiles(&sample, &[(analyze::CRUSH_BUDGET * 100.0) as f64, 55.0, 99.5,
-                                            SHOULDER_FITS_PCT]);
-        let (low, middle, high) = (q[0], q[1], q[2]);
-        bright = Some(q[3]);
+                                            SHOULDER_FITS_PCT, RELEASE_WIDE_PCT,
+                                            OPENING_PCT]);
+        let (low, middle, high, bright, wide, dark) = (q[0], q[1], q[2], q[3], q[4], q[5]);
         let mut anchor = middle;
         // The stops the highlight guard held the exposure back are given back
         // to the middle of the frame here, so a room is not left dark for its
@@ -681,6 +689,17 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
             (anchor, factor) = lift_shadows(low, anchor, high, factor, need);
             lift = (anchor - low) * (1.0 - factor);
         }
+        // Compression keeps the order of the base levels, so the percentile of
+        // the compressed light is the compressed percentile. A merged bracket's
+        // shoulder is fitted to the brightest of it, and an HDR picture's
+        // release to the middle, the bright tenth and the brightest.
+        let squeezed = |v: f32| anchor + (v - anchor) * factor;
+        d.bright = p.keep_highlights.then_some(squeezed(bright));
+        let given = if p.keep_highlights { d.lift.0 } else { 0.0 };
+        let shown = |v: f32| squeezed(v) + given;
+        d.opening = Opening::fitting(shown(middle), shown(dark), unseen_light(p, d.exposure),
+                                     p.open_shadows);
+        d.release = Release::fitting([middle, wide, bright].map(shown), factor);
         anchor
     };
     d.tone = (factor, anchor);
@@ -689,14 +708,10 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
                                  "shadow_lift_ev": round_to(lift, 2),
                                  "held_back_ev": round_to(d.held_back, 2),
                                  "given_back_ev": round_to(given, 2)}));
-    // Compression keeps the order of the base levels, so the percentile of the
-    // compressed light is the compressed percentile.
-    if let Some(b) = bright {
-        d.bright = p.keep_highlights.then_some(anchor + (b - anchor) * factor);
-    }
+    let release = d.release;
     let shoulder = d.bright.and_then(|b| match range {
         Range::Sdr => Shoulder::fitting(b, range),
-        Range::Hdr => Shoulder::fitting(relaxed(b + given, factor, HDR_BRACKET_KNEE), range),
+        Range::Hdr => Shoulder::fitting(release.apply(b + given), range),
     });
     let info = match shoulder {
         Some(s) => with(info, json!({"shoulder_knee": round_to(s.knee.exp2(), 3),
@@ -705,14 +720,14 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
     };
     report.add("tone mapping", info);
     if factor >= 0.995 && (detail_boost - 1.0).abs() < 1e-3 && given <= 0.0
-        && shoulder.is_none() && held.is_none() {
+        && shoulder.is_none() && held.is_none() && d.opening.gain <= 0.0
+        && (range == Range::Sdr || release.gain <= 0.0) {
         return factor;
     }
     let ceiling = HeldCeiling::new(range);
     // What the guard held back was for an ordinary screen's white: an HDR one
     // has room for it, so a bracket's highlights get back what its middle does.
     let give_all = range == Range::Hdr && p.keep_highlights;
-    let hdr_knee = if p.keep_highlights { HDR_BRACKET_KNEE } else { HDR_KNEE };
 
     for (i, px) in img.px_mut().iter_mut().enumerate() {
         let detail = log_y.d[i] - base.d[i];
@@ -723,9 +738,9 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
         } else {
             0.0
         };
-        let mut level = anchor + (base.d[i] - anchor) * factor + given_here;
+        let mut level = d.opening.apply(anchor + (base.d[i] - anchor) * factor + given_here, base.d[i]);
         if range == Range::Hdr {
-            level = relaxed(level, factor, hdr_knee);
+            level = release.apply(level);
         }
         let mut new_log = shoulder.map_or(level, |s| s.apply(level)) + detail * detail_boost;
         // What the dark frames held is rolled off under white here, detail
@@ -773,22 +788,120 @@ const TONE_FLOOR: f32 = 0.45;
 /// highlights when it gives back what the highlight guard held back.
 const HELD_FLOOR: f32 = 0.65;
 
-/// The scene light, after exposure, that an ordinary screen and an HDR one
-/// show alike: about a white sheet of paper's. Below it the two pictures are
-/// the same; what is brighter than it is what HDR has room for.
+/// The scene light, after exposure, where the HDR curve leaves the ordinary
+/// one: about a white sheet of paper's.
 const HDR_KNEE: f32 = 0.5;
 
-/// Where the compression is let go of in a merged bracket: middle grey, since
-/// the light above it is what the bracket was shot for.
-const HDR_BRACKET_KNEE: f32 = 0.15;
+/// The dark tenth of the frame, which `Opening` is fitted to.
+const OPENING_PCT: f64 = 10.0;
+/// What a merged bracket's dark tenth is brought to, in scene light after
+/// exposure, and the light its opening starts below at most.
+const OPENING_TO: f32 = 0.035;
+const OPENING_KNEE: f32 = 0.12;
+/// The most of their contrast that the deepest shadows give up for it.
+const OPENING_MOST: f32 = 0.6;
 
-/// A compressed level (log2), with the compression let go of above a knee:
-/// untouched at it, smooth through it, and a stop or two past it as far apart
-/// as the scene was.
+/// How far under the brightest frame's noise floor (`Preset::bracket_floor`)
+/// the opening ends, and how many stops it takes to: what no frame saw is
+/// left as dark as it came, rather than lifted as noise.
+const UNSEEN_STOPS: f32 = 4.5;
+const SEEN_STOPS: f32 = 2.0;
+
+/// The light under which a merged bracket's brightest frame saw nothing, at
+/// this exposure.
+fn unseen_light(p: &Preset, exposure: f32) -> f32 {
+    (p.bracket_floor * exposure).max(1e-12).log2() - UNSEEN_STOPS
+}
+
+/// How much of its colour noise an opened shadow has taken out, in full below
+/// the first lightness (Oklab) and fading to none at the second.
+const OPENED_CHROMA: f32 = 0.9;
+const OPENED_BELOW: (f32, f32) = (0.3, 0.5);
+
+/// How a merged bracket's shadows are opened on the tone map's large-scale
+/// light, below the middle of the frame: nothing at `knee` (log2), smooth
+/// through it, and further down closer together by `gain`, with the detail
+/// put back on top like everywhere else.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Opening {
+    knee: f32,
+    gain: f32,
+    /// The scene light (log2, before compression) under which nothing is opened;
+    /// in full from `SEEN_STOPS` above it.
+    unseen: f32,
+}
+
+impl Opening {
+    /// For the compressed levels (log2) of the frame's middle and dark tenth.
+    fn fitting(middle: f32, dark: f32, unseen: f32, share: f32) -> Opening {
+        let knee = middle.min(OPENING_KNEE.log2());
+        let gain = bend_to(knee - dark, OPENING_TO.log2() - dark).min(OPENING_MOST);
+        Opening { knee, gain: share * gain, unseen }
+    }
+
+    #[inline]
+    fn apply(&self, level: f32, light: f32) -> f32 {
+        if self.gain <= 0.0 || level >= self.knee || light <= self.unseen {
+            return level;
+        }
+        level + bend(self.knee - level, self.gain)
+            * kit::smoothstep(self.unseen, self.unseen + SEEN_STOPS, light)
+    }
+}
+
+/// A bend that starts at nothing and tends to `gain` stops a stop, `x` stops
+/// past where it starts.
 #[inline]
-fn relaxed(level: f32, factor: f32, knee: f32) -> f32 {
-    let x = level - knee.log2();
-    if x <= 0.0 { level } else { level + (1.0 / factor.max(0.1) - 1.0) * x * x / (x + 1.0) }
+fn bend(x: f32, gain: f32) -> f32 {
+    if x <= 0.0 { 0.0 } else { gain * x * x / (x + 1.0) }
+}
+
+/// The gain that bends `x` by `by`.
+fn bend_to(x: f32, by: f32) -> f32 {
+    if x <= 0.0 || by <= 0.0 { 0.0 } else { by * (x + 1.0) / (x * x) }
+}
+
+/// The share of the frame an HDR picture leaves at about white or under: what
+/// shines past it is the rest, as it is on the screens people master HDR on.
+const RELEASE_WIDE_PCT: f64 = 90.0;
+/// Where the release may start, in scene light: the middle of the frame, but
+/// never in the deep shadows of a night picture, nor above its whites.
+const RELEASE_KNEE: (f32, f32) = (0.07, 0.3);
+/// What it brings the brightest light of the frame to, and the bright tenth of
+/// it at most: the HDR curve shows 1 at about 1.1, and 1.8 at 2.3.
+const RELEASE_TOP: f32 = 2.3;
+const RELEASE_WIDE: f32 = 1.1;
+/// The most contrast the highlights may have, against the scene's own.
+const RELEASE_CONTRAST: f32 = 1.25;
+
+/// How an HDR picture lets go of the compression in the light above the middle
+/// of the frame: untouched at `knee` (log2), smooth through it, and past it as
+/// far apart as the scene was, or a little further where that leaves the
+/// highlights short of what an HDR screen is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Release {
+    knee: f32,
+    gain: f32,
+}
+
+impl Release {
+    /// For the compressed levels (log2) of the frame's middle, its bright tenth
+    /// and its brightest light.
+    fn fitting([middle, wide, bright]: [f32; 3], factor: f32) -> Release {
+        let knee = middle.clamp(RELEASE_KNEE.0.log2(), RELEASE_KNEE.1.log2());
+        // The gain that brings a level to a target: any will do under the knee.
+        let to = |level: f32, target: f32| {
+            if level <= knee { f32::INFINITY } else { bend_to(level - knee, target.log2() - level) }
+        };
+        let most = RELEASE_CONTRAST / factor.max(0.1) - 1.0;
+        let gain = to(bright, RELEASE_TOP).min(to(wide, RELEASE_WIDE)).min(most);
+        Release { knee, gain: gain.max(0.0) }
+    }
+
+    #[inline]
+    fn apply(&self, level: f32) -> f32 {
+        level + bend(level - self.knee, self.gain)
+    }
 }
 
 /// Above this share of the peak, the HDR curve rolls off toward it.
@@ -801,11 +914,27 @@ fn curve_hdr(x: f32) -> f32 {
     if x <= HDR_KNEE {
         return curve(x);
     }
-    let knee = curve(HDR_KNEE);
-    let y = knee + filmic_log_slope(HDR_KNEE) * knee / HDR_KNEE * (x - HDR_KNEE);
+    let (knee, slope) = hdr_line();
+    let y = knee + slope * (x - HDR_KNEE);
     let from = HDR_ROLL_OFF * kit::HDR_PEAK;
     let room = kit::HDR_PEAK - from;
     if y <= from { y } else { from + room * (y - from) / (room + y - from) }
+}
+
+/// Where the straight part of the HDR curve starts, and how steep it is.
+#[inline]
+fn hdr_line() -> (f32, f32) {
+    let knee = curve(HDR_KNEE);
+    (knee, filmic_log_slope(HDR_KNEE) * knee / HDR_KNEE)
+}
+
+/// The scene level the HDR curve takes to `y`, in its roll-off.
+fn curve_hdr_inverse(y: f32) -> f32 {
+    let from = HDR_ROLL_OFF * kit::HDR_PEAK;
+    let room = kit::HDR_PEAK - from;
+    let t = (y - from) / room;
+    let (knee, slope) = hdr_line();
+    HDR_KNEE + (from + room * t / (1.0 - t) - knee) / slope
 }
 
 /// The filmic curve, y = x (A x + B) / (C x² + D x + E).
@@ -864,7 +993,7 @@ const SHOULDER_FITS_PCT: f64 = 99.0;
 const SHOULDER_KNEE: f32 = 0.3;
 /// Where it brings the bright areas to: the filmic curve shows 1 at about
 /// 80 %, which leaves room for the detail riding on them.
-const SHOULDER_TOP: f32 = 0.5;
+const SHOULDER_TOP: f32 = 0.65;
 
 /// The same on an HDR screen: the HDR curve shows 3 at a little over twice
 /// white, short of where it starts to roll off.
@@ -950,9 +1079,9 @@ impl Vouched {
     }
 
     /// The weights of a single raw, once its marks have been through the same.
+    /// It vouches for nothing: `held` and `seen` are empty.
     pub fn from_clip(clip: &Plane) -> Vouched {
-        let n = clip.d.len();
-        Vouched { w: clip.w, held: vec![0; n], seen: vec![0; n],
+        Vouched { w: clip.w, held: Vec::new(), seen: Vec::new(),
                   clip: clip.d.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect() }
     }
 
@@ -1070,15 +1199,7 @@ impl HeldCeiling {
                 let (qa, qb, qc) = (t * c - a, t * d - b, t * e);
                 (-qb - (qb * qb - 4.0 * qa * qc).sqrt()) / (2.0 * qa)
             }
-            Range::Hdr => {
-                // The HDR curve, undone: the roll-off, then the straight part.
-                let from = HDR_ROLL_OFF * kit::HDR_PEAK;
-                let room = kit::HDR_PEAK - from;
-                let t = (HELD_TOP_DISPLAY * kit::HDR_PEAK - from) / room;
-                let knee = curve(HDR_KNEE);
-                let slope = filmic_log_slope(HDR_KNEE) * knee / HDR_KNEE;
-                HDR_KNEE + (from + room * t / (1.0 - t) - knee) / slope
-            }
+            Range::Hdr => curve_hdr_inverse(HELD_TOP_DISPLAY * kit::HDR_PEAK),
         };
         let top = x.log2();
         HeldCeiling { knee: top - HELD_KNEE_STOPS, room: HELD_KNEE_STOPS }
@@ -1109,7 +1230,7 @@ pub fn filmic_hdr(img: &mut Image, clip: Option<&[u8]>) {
         let out = filmic_px(*px, Range::Hdr, curve_hdr);
         let doubt = clip.map_or(0.0, |c| c[i] as f32 / 255.0);
         // Below where the ordinary curve starts to bleach, the two are one.
-        if doubt <= 0.0 && px[0].max(px[1]).max(px[2]) < HDR_BLEACHES {
+        if doubt <= 0.0 && px[0].max(px[1]).max(px[2]) < BLEACHES_FROM {
             *px = out;
             continue;
         }
@@ -1165,7 +1286,7 @@ pub fn smooth_clipped(img: &mut Image, clip: &[u8]) {
 
 /// The scene level below which `filmic` bleaches nothing: its curve is under
 /// 0.55 there.
-const HDR_BLEACHES: f32 = 0.4;
+const BLEACHES_FROM: f32 = 0.4;
 
 /// `px`, at the lightness of `least` if it has less: bleaching a bright
 /// saturated colour gives it light its own hue does not have, and an HDR
@@ -1309,6 +1430,35 @@ fn denoise_skipped(on: bool, measured: f32) -> &'static str {
     if !on { "switched_off" } else if measured > 0.01 { "turned_down" } else { "clean_enough" }
 }
 
+/// The hue bright blues lean from most, 235° in Oklab, as its cosine and sine.
+const BLUE_HUE: (f32, f32) = (-0.573_576, -0.819_152);
+/// How far from it they still lean, 50°, as a cosine.
+const BLUE_REACH: f32 = 0.642_788;
+/// How far they are turned back at most, 8°.
+const BLUE_TURN: f32 = 0.139_626;
+/// The lightness where the turn starts, and where it is full.
+const BLUE_LIGHT: (f32, f32) = (0.4, 0.75);
+
+/// A colour with the lean toward violet taken out of its bright blue. A
+/// camera's curve, on every channel, turns a bright blue toward cyan; ours keeps
+/// the hue, which leaves skies and water too violet.
+#[inline]
+fn truer_blue(l: f32, a: f32, b: f32) -> (f32, f32) {
+    // How near the hue is, as a cosine: what is nowhere near is left as it is.
+    let near = a * BLUE_HUE.0 + b * BLUE_HUE.1;
+    if near <= 0.0 || l <= BLUE_LIGHT.0 {
+        return (a, b);
+    }
+    let chroma = (a * a + b * b).sqrt();
+    if near <= BLUE_REACH * chroma {
+        return (a, b);
+    }
+    let turn = BLUE_TURN * kit::smoothstep(BLUE_REACH, 1.0, near / chroma)
+        * kit::smoothstep(BLUE_LIGHT.0, BLUE_LIGHT.1, l);
+    let (sin, cos) = turn.sin_cos();
+    (a * cos + b * sin, b * cos - a * sin)
+}
+
 /// Levels, contrast, vibrance, denoising and sharpening in Oklab.
 pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharpen_sigma: f32,
                         focus_sigma: f32, render_scale: f32,
@@ -1317,6 +1467,12 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
     let top_lightness = range.top_lightness();
     let n = img.w * img.h;
     let Lab { l: mut lightness, mut a, mut b } = Lab::from_rgb(img);
+    let blue = s.on("blue");
+    if blue {
+        report.add("blues", json!({"applied": true}));
+    } else {
+        report.skipped("blues", "switched_off", json!({}));
+    }
     for i in 0..n {
         // A colour far enough outside sRGB can have positive luminance and
         // still land below zero lightness here.
@@ -1324,6 +1480,9 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
             lightness.d[i] = 0.0;
             a.d[i] = 0.0;
             b.d[i] = 0.0;
+        }
+        if blue {
+            (a.d[i], b.d[i]) = truer_blue(lightness.d[i], a.d[i], b.d[i]);
         }
     }
 
@@ -1435,17 +1594,25 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
     // replacing it.
     let auto_chroma = if p.denoise { ((noise - 0.18) / 0.5).clamp(0.0, 1.0) * 0.85 } else { 0.0 };
     let chroma_blend = with_user(auto_chroma, s.denoise, 0.95);
-    if s.on("denoise_chroma") && chroma_blend > 0.01 {
+    // Opened shadows bring their colour noise up with them, clean frame or not.
+    let opened = if p.denoise { with_user(OPENED_CHROMA, s.denoise, 0.95) } else { 0.0 };
+    let more = (opened - chroma_blend).max(0.0) * d.opening.gain / OPENING_MOST;
+    if s.on("denoise_chroma") && chroma_blend.max(more) > 0.01 {
         let radius = ((long_edge as f32 / 350.0).round() as usize).max(3);
-        let blend = chroma_blend;
         let [fa, fb] = kit::guided_filter_each(&light_new, [&a, &b], radius, 4e-4, 2);
+        let (dark, light) = OPENED_BELOW;
         for i in 0..n {
+            let blend = if more > 0.0 {
+                chroma_blend + more * (1.0 - kit::smoothstep(dark, light, light_new.d[i]))
+            } else {
+                chroma_blend
+            };
             a.d[i] = a.d[i] * (1.0 - blend) + fa.d[i] * blend;
             b.d[i] = b.d[i] * (1.0 - blend) + fb.d[i] * blend;
         }
         report.add("colour noise",
-            json!({"applied": true, "radius": radius, "blend": round_to(blend, 3),
-                   "measured": round_to(auto_chroma, 3), "user": round_to(s.denoise, 2)}));
+            json!({"applied": true, "radius": radius, "blend": round_to(chroma_blend, 3),
+                   "opened": round_to(more, 3), "measured": round_to(auto_chroma, 3), "user": round_to(s.denoise, 2)}));
     } else {
         report.skipped("colour noise", denoise_skipped(s.on("denoise_chroma"), auto_chroma),
                        json!({"noise": round_to(noise, 3)}));
@@ -1710,7 +1877,8 @@ pub fn process(mut img: Image, settings: &Settings, args: ProcessArgs, report: &
 
     step(&mut progress, &mut mark);
     apply_local_tone_map(&mut img, &thumb, settings, &p, long_edge, &mut d, frozen,
-                         vouched.as_ref().map(|v| v.held.as_slice()), range, report);
+                         vouched.as_ref().map(|v| v.held.as_slice()).filter(|h| !h.is_empty()),
+                         range, report);
     // Local filters on the light as it will be shown, before the shoulder
     // rolls it off; see `local` for why not earlier.
     crate::local::apply_filters(&mut img, &settings.filters, frame, args.masks);
@@ -1730,7 +1898,7 @@ pub fn process(mut img: Image, settings: &Settings, args: ProcessArgs, report: &
     step(&mut progress, &mut mark);
     let mut out = apply_perceptual(&img, settings, &p, noise, args.sharpen_sigma, args.focus_sigma, args.render_scale, long_edge, &mut d, frozen,
                                report, args.stats_rect, range);
-    if let Some(v) = &vouched {
+    if let Some(v) = vouched.as_ref().filter(|v| !v.held.is_empty()) {
         let (capped, lifted) = v.enforce(&mut out, range);
         report.add("bracket bounds", json!({"capped": capped, "lifted": lifted}));
     }
@@ -1769,28 +1937,92 @@ mod tests {
     }
 
     /// The HDR curve is the ordinary one up to its knee, and past it goes on
-    /// rising, without a kink, short of the peak; and so does letting go of
-    /// the tone map's compression.
+    /// rising, without a kink, short of the peak.
     #[test]
     fn the_hdr_curve_goes_on_from_the_ordinary_one() {
         assert_eq!(curve_hdr(0.3), curve(0.3));
-        assert_eq!(relaxed(HDR_KNEE.log2() - 1.0, 0.6, HDR_KNEE), HDR_KNEE.log2() - 1.0);
         let smooth = |f: &dyn Fn(f32) -> f32, at: f32| {
             let slope = |from: f32, to: f32| (f(to) - f(from)) / (to - from);
             let (a, b) = (slope(at - 0.01, at), slope(at, at + 0.01));
             assert!((a - b).abs() < 0.03 * a, "a kink at {at}: {a} then {b}");
         };
         smooth(&curve_hdr, HDR_KNEE);
-        smooth(&|x| relaxed(x, 0.6, HDR_KNEE), HDR_KNEE.log2());
         let mut last = 0.0;
         for i in 0..4000 {
             let y = curve_hdr(i as f32 * 0.01);
             assert!(y >= last && y <= kit::HDR_PEAK, "{last} then {y}");
             last = y;
         }
-        // Far past it, the levels are as far apart as the scene's were.
-        let (a, b) = (relaxed(2.0 * 0.6, 0.6, HDR_KNEE), relaxed(5.0 * 0.6, 0.6, HDR_KNEE));
-        assert!((b - a - 3.0).abs() < 0.35, "{}", b - a);
+    }
+
+    /// Letting go of the compression leaves the middle alone, bends without a
+    /// kink, and takes the brightest light to where an HDR screen shows it, but
+    /// for a frame that is bright all over, or one with no room for it.
+    #[test]
+    fn an_hdr_picture_lets_go_of_the_compression_above_the_middle() {
+        let dusk = Release::fitting([-3.85, -2.1, -0.57], 0.706);
+        assert_eq!(dusk.apply(-5.0), -5.0);
+        let (a, b) = ((dusk.apply(dusk.knee) - dusk.apply(dusk.knee - 0.01)) / 0.01,
+                      (dusk.apply(dusk.knee + 0.01) - dusk.knee) / 0.01);
+        assert!((a - b).abs() < 0.03, "a kink: {a} then {b}");
+        assert!((dusk.apply(-0.57).exp2() - RELEASE_TOP).abs() < 0.02);
+        // Never more contrast than the bound, over the scene's own.
+        for (levels, factor) in [([-3.85, -2.1, -0.57], 0.706), ([-3.0, -1.2, -0.6], 0.675),
+                                 ([-5.0, -4.5, -4.0], 0.5)] {
+            let r = Release::fitting(levels, factor);
+            let slope = (r.apply(9.0) - r.apply(8.9)) / 0.1 * factor;
+            assert!(slope <= RELEASE_CONTRAST + 1e-3, "{slope}");
+        }
+        // A frame that is bright all over keeps nine tenths of it near white.
+        let bright = Release::fitting([-1.8, -0.3, 0.1], 0.8);
+        assert!(bright.apply(-0.3) <= RELEASE_WIDE.log2() + 1e-3);
+        assert_eq!(Release::fitting([-1.0, 0.5, 1.5], 0.8).gain, 0.0, "already there");
+    }
+
+    /// A merged bracket's shadows are opened below the middle: in order, without
+    /// a kink, to where the dark tenth is wanted, and not what no frame saw, nor
+    /// any frame but a bracket's.
+    #[test]
+    fn a_brackets_shadows_are_opened_but_not_what_it_never_saw() {
+        let o = Opening::fitting(-3.85, -5.96, -11.0, 1.0);
+        assert_eq!(o.apply(-3.0, -3.0), -3.0, "above the middle");
+        let lifted = o.apply(-5.96, -8.3);
+        assert!(lifted > -5.96 + 0.8 && lifted <= OPENING_TO.log2() + 1e-3, "{lifted}");
+        let mut last = f32::MIN;
+        for i in 0..800 {
+            let level = -12.0 + i as f32 * 0.01;
+            let to = o.apply(level, -4.0);
+            assert!(to > last && to >= level, "{level} to {to}, after {last}");
+            last = to;
+        }
+        assert!((o.apply(o.knee - 0.01, -4.0) - o.knee + 0.01).abs() < 1e-3, "a kink");
+        assert_eq!(o.apply(-9.0, -11.0), -9.0, "no frame saw it");
+        assert_eq!(Opening::fitting(-3.85, -5.96, -11.0, 0.0).apply(-6.0, -6.0), -6.0);
+        assert_eq!(Opening::fitting(-3.0, -4.0, -11.0, 1.0).gain, 0.0, "already open");
+    }
+
+    /// Bright blues are turned toward cyan, and nothing else is: the hues stay in
+    /// order, the chroma stays, and so do dark blues, greys and other colours.
+    #[test]
+    fn bright_blues_are_turned_from_violet_and_nothing_else_is() {
+        let turned = |l: f32, hue: f32| {
+            let (b, a) = hue.to_radians().sin_cos();
+            let (x, y) = truer_blue(l, 0.1 * a, 0.1 * b);
+            assert!((x.hypot(y) - 0.1).abs() < 1e-6, "the chroma moved");
+            y.atan2(x).to_degrees().rem_euclid(360.0)
+        };
+        assert!((turned(0.8, 235.0) - 227.0).abs() < 0.1);
+        assert!((turned(0.3, 235.0) - 235.0).abs() < 1e-3, "a dark blue");
+        for hue in [0.0, 30.0, 110.0, 150.0, 180.0, 290.0, 330.0] {
+            assert!((turned(0.8, hue) - hue).abs() < 1e-3, "{hue} turned");
+        }
+        let mut last = 0.0;
+        for i in 0..720 {
+            let hue = turned(0.8, 170.0 + i as f32 * 0.2);
+            assert!(hue > last, "the hues turned over at {hue}");
+            last = hue;
+        }
+        assert_eq!(truer_blue(0.8, 0.0, 0.0), (0.0, 0.0));
     }
 
     /// The roll-off toward a held highlight's ceiling leaves what is below its

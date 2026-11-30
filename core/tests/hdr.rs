@@ -1,5 +1,4 @@
-//! Developing for an HDR screen: the ordinary picture up to about white, and
-//! past it the light the ordinary one has to squeeze.
+//! Developing for an HDR screen; see `Development::render_hdr`.
 
 mod common;
 use common::*;
@@ -28,12 +27,17 @@ fn brightest(px: &[f32; 3]) -> f32 {
     px[0].max(px[1]).max(px[2])
 }
 
+/// The same picture in the shadows; from the middle up, where the HDR one lets
+/// go of the tone map's compression, it is never the dimmer of the two.
 #[test]
-fn below_white_the_two_are_one_picture() {
+fn below_the_middle_the_two_are_one_picture() {
     let (sdr, hdr) = both(bright(), &Settings::default());
-    for (s, h) in sdr.px().iter().zip(hdr.px()).filter(|(s, _)| brightest(s) < 0.5) {
+    for (s, h) in sdr.px().iter().zip(hdr.px()) {
         for c in 0..3 {
-            assert!((s[c] - h[c]).abs() < 0.01, "{s:?} became {h:?}");
+            if brightest(s) < 0.1 {
+                assert!((s[c] - h[c]).abs() < 0.01, "{s:?} became {h:?}");
+            }
+            assert!(h[c] > s[c] - 0.01, "dimmer: {s:?} became {h:?}");
         }
     }
 }
@@ -92,10 +96,13 @@ fn a_grade_goes_on_past_white() {
 }
 
 #[test]
-fn grain_stays_in_range() {
-    let s = Settings::from_json(&json!({"grain": 1.0}));
-    let (_, hdr) = both(bright(), &s);
-    assert!(hdr.px().iter().all(|p| p.iter().all(|v| (-0.5..=kit::HDR_PEAK).contains(v))));
+fn grain_stops_at_white() {
+    let (_, plain) = both(bright(), &Settings::default());
+    let (_, hdr) = both(bright(), &Settings::from_json(&json!({"grain": 1.0})));
+    let pairs = || plain.px().iter().zip(hdr.px());
+    assert!(pairs().filter(|(p, _)| kit::luminance_px(*p) > 1.05)
+                .all(|(p, g)| (0..3).all(|c| (p[c] - g[c]).abs() < 1e-3)), "grain past white");
+    assert!(pairs().any(|(p, g)| (p[0] - g[0]).abs() > 0.01), "no grain at all");
 }
 
 #[test]

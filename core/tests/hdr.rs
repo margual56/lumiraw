@@ -28,12 +28,17 @@ fn brightest(px: &[f32; 3]) -> f32 {
     px[0].max(px[1]).max(px[2])
 }
 
+/// The same picture in the shadows; from the middle up, where the HDR one lets
+/// go of the tone map's compression, it is never the dimmer of the two.
 #[test]
-fn below_white_the_two_are_one_picture() {
+fn below_the_middle_the_two_are_one_picture() {
     let (sdr, hdr) = both(bright(), &Settings::default());
-    for (s, h) in sdr.px().iter().zip(hdr.px()).filter(|(s, _)| brightest(s) < 0.5) {
+    for (s, h) in sdr.px().iter().zip(hdr.px()) {
         for c in 0..3 {
-            assert!((s[c] - h[c]).abs() < 0.01, "{s:?} became {h:?}");
+            if brightest(s) < 0.1 {
+                assert!((s[c] - h[c]).abs() < 0.01, "{s:?} became {h:?}");
+            }
+            assert!(h[c] > s[c] - 0.01, "dimmer: {s:?} became {h:?}");
         }
     }
 }

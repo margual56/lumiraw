@@ -139,6 +139,8 @@ pub struct Decisions {
     /// The level (log2) the tone map brought a merged bracket's bright areas
     /// to before any shoulder, which each range's is fitted to.
     pub bright: Option<f32>,
+    /// How an HDR picture lets go of the compression; see `Release`.
+    pub release: Option<Release>,
     /// Black and white point, when levels were applied.
     pub levels: Option<(f32, f32)>,
     /// The contrast curve's amount and pivot.
@@ -157,7 +159,7 @@ pub struct Decisions {
 
 impl Default for Decisions {
     fn default() -> Self {
-        Decisions { wb: None, exposure: 1.0, tone: (1.0, 0.0), bright: None, levels: None,
+        Decisions { wb: None, exposure: 1.0, tone: (1.0, 0.0), bright: None, release: None, levels: None,
                     contrast: (0.0, 0.5), vibrance: 1.0, air: None, held_back: 0.0,
                     lift: (0.0, 0.0, 0.0) }
     }
@@ -647,6 +649,8 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
     // The brightest large-scale light (log2, before compression) a merged
     // bracket's shoulder is fitted to.
     let mut bright = None;
+    // The middle, the bright tenth and the brightest light, for an HDR picture.
+    let mut spread = None;
     let anchor = if frozen {
         d.tone.1
     } else {
@@ -658,9 +662,10 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
             }
         }
         let q = kit::percentiles(&sample, &[(analyze::CRUSH_BUDGET * 100.0) as f64, 55.0, 99.5,
-                                            SHOULDER_FITS_PCT]);
+                                            SHOULDER_FITS_PCT, RELEASE_WIDE_PCT]);
         let (low, middle, high) = (q[0], q[1], q[2]);
         bright = Some(q[3]);
+        spread = Some([middle, q[4], q[3]]);
         let mut anchor = middle;
         // The stops the highlight guard held the exposure back are given back
         // to the middle of the frame here, so a room is not left dark for its
@@ -694,9 +699,15 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
     if let Some(b) = bright {
         d.bright = p.keep_highlights.then_some(anchor + (b - anchor) * factor);
     }
+    if let Some(levels) = spread {
+        let given = if p.keep_highlights { given } else { 0.0 };
+        let levels = levels.map(|v| anchor + (v - anchor) * factor + given);
+        d.release = Some(Release::fitting(levels, factor));
+    }
+    let release = d.release.unwrap_or(Release { knee: HDR_KNEE.log2(), gain: 1.0 / factor.max(0.1) - 1.0 });
     let shoulder = d.bright.and_then(|b| match range {
         Range::Sdr => Shoulder::fitting(b, range),
-        Range::Hdr => Shoulder::fitting(relaxed(b + given, factor, HDR_BRACKET_KNEE), range),
+        Range::Hdr => Shoulder::fitting(release.apply(b + given), range),
     });
     let info = match shoulder {
         Some(s) => with(info, json!({"shoulder_knee": round_to(s.knee.exp2(), 3),
@@ -712,7 +723,6 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
     // What the guard held back was for an ordinary screen's white: an HDR one
     // has room for it, so a bracket's highlights get back what its middle does.
     let give_all = range == Range::Hdr && p.keep_highlights;
-    let hdr_knee = if p.keep_highlights { HDR_BRACKET_KNEE } else { HDR_KNEE };
 
     for (i, px) in img.px_mut().iter_mut().enumerate() {
         let detail = log_y.d[i] - base.d[i];
@@ -725,7 +735,7 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
         };
         let mut level = anchor + (base.d[i] - anchor) * factor + given_here;
         if range == Range::Hdr {
-            level = relaxed(level, factor, hdr_knee);
+            level = release.apply(level);
         }
         let mut new_log = shoulder.map_or(level, |s| s.apply(level)) + detail * detail_boost;
         // What the dark frames held is rolled off under white here, detail
@@ -778,17 +788,49 @@ const HELD_FLOOR: f32 = 0.65;
 /// the same; what is brighter than it is what HDR has room for.
 const HDR_KNEE: f32 = 0.5;
 
-/// Where the compression is let go of in a merged bracket: middle grey, since
-/// the light above it is what the bracket was shot for.
-const HDR_BRACKET_KNEE: f32 = 0.15;
+/// The share of the frame an HDR picture leaves at about white or under: what
+/// shines past it is the rest, as it is on the screens people master HDR on.
+const RELEASE_WIDE_PCT: f64 = 90.0;
+/// Where the release may start, in scene light: the middle of the frame, but
+/// never in the deep shadows of a night picture, nor above its whites.
+const RELEASE_KNEE: (f32, f32) = (0.07, 0.3);
+/// What it brings the brightest light of the frame to, and the bright tenth of
+/// it at most: the HDR curve shows 1 at about 1.1, and 1.8 at 2.3.
+const RELEASE_TOP: f32 = 2.3;
+const RELEASE_WIDE: f32 = 1.1;
+/// The most contrast the highlights may have, against the scene's own.
+const RELEASE_CONTRAST: f32 = 1.25;
 
-/// A compressed level (log2), with the compression let go of above a knee:
-/// untouched at it, smooth through it, and a stop or two past it as far apart
-/// as the scene was.
-#[inline]
-fn relaxed(level: f32, factor: f32, knee: f32) -> f32 {
-    let x = level - knee.log2();
-    if x <= 0.0 { level } else { level + (1.0 / factor.max(0.1) - 1.0) * x * x / (x + 1.0) }
+/// How an HDR picture lets go of the compression in the light above the middle
+/// of the frame: untouched at `knee` (log2), smooth through it, and past it as
+/// far apart as the scene was, or a little further where that leaves the
+/// highlights short of what an HDR screen is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Release {
+    knee: f32,
+    gain: f32,
+}
+
+impl Release {
+    /// For the compressed levels (log2) of the frame's middle, its bright tenth
+    /// and its brightest light.
+    fn fitting([middle, wide, bright]: [f32; 3], factor: f32) -> Release {
+        let knee = middle.clamp(RELEASE_KNEE.0.log2(), RELEASE_KNEE.1.log2());
+        // The gain that brings a level to a target.
+        let to = |level: f32, target: f32| {
+            let x = level - knee;
+            if x <= 0.0 { f32::INFINITY } else { (target.log2() - level).max(0.0) * (x + 1.0) / (x * x) }
+        };
+        let most = RELEASE_CONTRAST / factor.max(0.1) - 1.0;
+        let gain = to(bright, RELEASE_TOP).min(to(wide, RELEASE_WIDE)).min(most);
+        Release { knee, gain: gain.max(0.0) }
+    }
+
+    #[inline]
+    fn apply(&self, level: f32) -> f32 {
+        let x = level - self.knee;
+        if x <= 0.0 { level } else { level + self.gain * x * x / (x + 1.0) }
+    }
 }
 
 /// Above this share of the peak, the HDR curve rolls off toward it.
@@ -1769,28 +1811,46 @@ mod tests {
     }
 
     /// The HDR curve is the ordinary one up to its knee, and past it goes on
-    /// rising, without a kink, short of the peak; and so does letting go of
-    /// the tone map's compression.
+    /// rising, without a kink, short of the peak.
     #[test]
     fn the_hdr_curve_goes_on_from_the_ordinary_one() {
         assert_eq!(curve_hdr(0.3), curve(0.3));
-        assert_eq!(relaxed(HDR_KNEE.log2() - 1.0, 0.6, HDR_KNEE), HDR_KNEE.log2() - 1.0);
         let smooth = |f: &dyn Fn(f32) -> f32, at: f32| {
             let slope = |from: f32, to: f32| (f(to) - f(from)) / (to - from);
             let (a, b) = (slope(at - 0.01, at), slope(at, at + 0.01));
             assert!((a - b).abs() < 0.03 * a, "a kink at {at}: {a} then {b}");
         };
         smooth(&curve_hdr, HDR_KNEE);
-        smooth(&|x| relaxed(x, 0.6, HDR_KNEE), HDR_KNEE.log2());
         let mut last = 0.0;
         for i in 0..4000 {
             let y = curve_hdr(i as f32 * 0.01);
             assert!(y >= last && y <= kit::HDR_PEAK, "{last} then {y}");
             last = y;
         }
-        // Far past it, the levels are as far apart as the scene's were.
-        let (a, b) = (relaxed(2.0 * 0.6, 0.6, HDR_KNEE), relaxed(5.0 * 0.6, 0.6, HDR_KNEE));
-        assert!((b - a - 3.0).abs() < 0.35, "{}", b - a);
+    }
+
+    /// Letting go of the compression leaves the middle alone, bends without a
+    /// kink, and takes the brightest light to where an HDR screen shows it, but
+    /// for a frame that is bright all over, or one with no room for it.
+    #[test]
+    fn an_hdr_picture_lets_go_of_the_compression_above_the_middle() {
+        let dusk = Release::fitting([-3.85, -2.1, -0.57], 0.706);
+        assert_eq!(dusk.apply(-5.0), -5.0);
+        let (a, b) = ((dusk.apply(dusk.knee) - dusk.apply(dusk.knee - 0.01)) / 0.01,
+                      (dusk.apply(dusk.knee + 0.01) - dusk.knee) / 0.01);
+        assert!((a - b).abs() < 0.03, "a kink: {a} then {b}");
+        assert!((dusk.apply(-0.57).exp2() - RELEASE_TOP).abs() < 0.02);
+        // Never more contrast than the bound, over the scene's own.
+        for (levels, factor) in [([-3.85, -2.1, -0.57], 0.706), ([-3.0, -1.2, -0.6], 0.675),
+                                 ([-5.0, -4.5, -4.0], 0.5)] {
+            let r = Release::fitting(levels, factor);
+            let slope = (r.apply(9.0) - r.apply(8.9)) / 0.1 * factor;
+            assert!(slope <= RELEASE_CONTRAST + 1e-3, "{slope}");
+        }
+        // A frame that is bright all over keeps nine tenths of it near white.
+        let bright = Release::fitting([-1.8, -0.3, 0.1], 0.8);
+        assert!(bright.apply(-0.3) <= RELEASE_WIDE.log2() + 1e-3);
+        assert_eq!(Release::fitting([-1.0, 0.5, 1.5], 0.8).gain, 0.0, "already there");
     }
 
     /// The roll-off toward a held highlight's ceiling leaves what is below its

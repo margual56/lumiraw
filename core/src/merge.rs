@@ -320,6 +320,8 @@ const NOISE_FLOOR: f32 = 0.0015;
 pub(crate) const TRUSTED_LOW: f32 = 0.02;
 const TRUSTED_HIGH: f32 = 0.80;
 const CEILING: f32 = 0.97;
+/// Frames whose exposures are within this ratio clip together.
+const SAME_EXPOSURE: f32 = 0.7;
 
 /// How many stops apart two frames are according to their pixels, and how
 /// tightly the frame agrees with itself about that number.
@@ -553,6 +555,13 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
         }
     }
 
+    // The frames given the least light, which clip last: where one of these is
+    // clipped, the light was at least its ceiling, and a frame that read less
+    // was not looking at the same thing.
+    let dimmest = scale.iter().cloned().fold(0.0f32, f32::max);
+    let last_to_clip: Vec<usize> =
+        (0..frames.len()).filter(|j| scale[*j] >= SAME_EXPOSURE * dimmest).collect();
+
     let mut out = Image::new(w, h);
     let mut uncovered = 0usize;
     for i in 0..n {
@@ -580,6 +589,21 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
                     out.d[i * 3 + c] = out.d[i * 3 + c].max(measured);
                 }
             }
+        }
+    }
+    for (i, px) in out.px_mut().iter_mut().enumerate() {
+        let floor = last_to_clip.iter().filter_map(|j| {
+            let frame = &frames[*j];
+            let (sx, sy) = warps[*j].source(i % w, i / w, w, h)?;
+            let at = sy * w + sx;
+            let seen = frame.linear.px()[at];
+            // Its least channel: the only one sure to be no more than the
+            // light there was, once reconstruction has filled in the others.
+            (frame.fullness(at, seen) >= CEILING)
+                .then(|| seen[0].min(seen[1]).min(seen[2]) * scale[*j])
+        }).fold(0.0f32, f32::max);
+        if floor > 0.0 {
+            *px = px.map(|v| v.max(floor));
         }
     }
     notes.uncovered = uncovered as f32 / n as f32;
@@ -1314,6 +1338,29 @@ mod tests {
         let at = |x: usize| merged.d[row + x * 3];
         let ratio = at(120) / at(112);
         assert!(ratio > 1.25 && ratio < 1.65, "expected about 1.42x, got {ratio}");
+    }
+
+    /// A lamp one of the darkest frames clipped, and another, not quite lined up
+    /// with it, read a coloured fringe of: the fringe is not the lamp.
+    #[test]
+    fn a_clipped_reading_is_a_floor_for_a_misplaced_one() {
+        let mut frames = bracket((0, 0));
+        let again = Frame { name: "again".into(), linear: frames[0].linear.clone(),
+                            meta: frames[0].meta.clone(), exif: Vec::new(),
+                            saturation: Vec::new() };
+        frames.push(again);
+        let at = 20 * frames[0].linear.w + 60;
+        frames[0].linear.px_mut()[at] = [0.5, 0.03, 0.75];
+        for j in 1..4 {
+            frames[j].linear.px_mut()[at] = [1.0; 3];
+        }
+        let (merged, notes) = merge(&frames, Options { align: false, deghost: Some(0.0) }).unwrap();
+        let ceiling = (-notes.stops[3]).exp2() * (-notes.units_stops).exp2();
+        let px = merged.px()[at];
+        assert!(px.iter().all(|v| *v >= 0.99 * ceiling), "the fringe came through: {px:?}");
+        // A reading no frame contradicts is left alone.
+        let beside = merged.px()[at + 1];
+        assert!(beside.iter().all(|v| *v < 0.9 * ceiling), "{beside:?}");
     }
 
     /// A camera that moved between frames has to be put back.

@@ -794,9 +794,12 @@ fn agreement(reference: &Frame, other: &Frame, warp: &Warp, scale: f32,
     let noise = NOISE_FLOOR * scale.clamp(AGREE_LEAST, 1.0);
     for y in 0..out.h {
         for x in 0..out.w {
-            let Some((sx, sy)) = warp.source((2 * x).min(w - 1), (2 * y).min(h - 1), w, h)
-                else { continue };
             let i = y * out.w + x;
+            let Some((sx, sy)) = warp.source((2 * x).min(w - 1), (2 * y).min(h - 1), w, h) else {
+                // Not in the frame, which is not looking at something else.
+                out.d[i] = 1.0;
+                continue;
+            };
             let k = (sy / 2).min(out.h - 1) * out.w + (sx / 2).min(out.w - 1);
             let (a, b) = (theirs.d[k] + noise, mine.d[i] + noise);
             // Most agree by far, which needs no logarithm to tell.
@@ -2159,6 +2162,16 @@ mod tests {
                 "the merge decided to remove nothing without saying so");
         assert_eq!(notes.ghosted, 0.0, "the merge was substituted into on a static scene");
         assert_eq!(notes.deghost_used, 0.0);
+    }
+
+    /// A frame that moved does not cover the reference's edges, where it cannot
+    /// have been looking at something else.
+    #[test]
+    fn an_edge_a_frame_does_not_cover_is_not_movement() {
+        let (_, notes) = merge(&bracket((9, 6)), Options { align: true, deghost: None }).unwrap();
+        assert!(notes.shifts.iter().any(|s| *s != (0, 0)), "the frames did not move");
+        // The objects' own edges, at half size, are all that is left.
+        assert!(measured(&notes) < 0.02, "{:?}", notes.findings);
     }
 
     /// And the other half: something that did move still gets caught.

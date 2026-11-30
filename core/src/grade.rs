@@ -1585,12 +1585,12 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
     // replacing it.
     let auto_chroma = if p.denoise { ((noise - 0.18) / 0.5).clamp(0.0, 1.0) * 0.85 } else { 0.0 };
     let chroma_blend = with_user(auto_chroma, s.denoise, 0.95);
-    if s.on("denoise_chroma") && chroma_blend > 0.01 {
+    // Opened shadows bring their colour noise up with them, clean frame or not.
+    let opened = if p.denoise { with_user(OPENED_CHROMA, s.denoise, 0.95) } else { 0.0 };
+    let more = (opened - chroma_blend).max(0.0) * d.opening.gain / OPENING_MOST;
+    if s.on("denoise_chroma") && chroma_blend.max(more) > 0.01 {
         let radius = ((long_edge as f32 / 350.0).round() as usize).max(3);
         let [fa, fb] = kit::guided_filter_each(&light_new, [&a, &b], radius, 4e-4, 2);
-        // Opened shadows bring their colour noise up with them.
-        let opened = with_user(OPENED_CHROMA, s.denoise, 0.95);
-        let more = (opened - chroma_blend).max(0.0) * p.open_shadows;
         let (dark, light) = OPENED_BELOW;
         for i in 0..n {
             let blend = if more > 0.0 {
@@ -1603,7 +1603,7 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
         }
         report.add("colour noise",
             json!({"applied": true, "radius": radius, "blend": round_to(chroma_blend, 3),
-                   "measured": round_to(auto_chroma, 3), "user": round_to(s.denoise, 2)}));
+                   "opened": round_to(more, 3), "measured": round_to(auto_chroma, 3), "user": round_to(s.denoise, 2)}));
     } else {
         report.skipped("colour noise", denoise_skipped(s.on("denoise_chroma"), auto_chroma),
                        json!({"noise": round_to(noise, 3)}));

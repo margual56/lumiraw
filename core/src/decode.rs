@@ -172,13 +172,7 @@ fn develop_raw(raw: &raw::Raw, meta: Meta, denoiser: Option<Denoiser>) -> Decode
             if let Some(d) = denoiser {
                 denoised = crate::denoise::denoise(&mut cfa_plane, cfa, raw.area, d.net, d.progress);
             }
-            if raw.has_gains() {
-                for (y, row) in cfa_plane.d.chunks_exact_mut(raw.width).enumerate() {
-                    for (x, v) in row.iter_mut().enumerate() {
-                        *v *= raw.gain_at(x, y, 0);
-                    }
-                }
-            }
+            raw.even_out(&mut cfa_plane);
             for (y, row) in cfa_plane.d.chunks_exact_mut(raw.width).enumerate() {
                 let gains: Vec<f32> = (0..cfa.width).map(|x| wb[cfa.color_at(y, x).min(2)]).collect();
                 // Only the top is clamped. Noise around black is as much
@@ -705,27 +699,37 @@ const HOT_OVER: f32 = 0.004;
 /// of a Bayer mosaic: one that stands out alone from those of its colour and from
 /// the other colours beside it, which a star's light reaches too. How many.
 fn mend_hot(cfa: &mut Plane, pattern: &CFA) -> usize {
-    if pattern.width != 2 || pattern.height != 2 {
+    let (w, h) = (cfa.w, cfa.h);
+    if pattern.width != 2 || pattern.height != 2 || w < 5 {
         return 0;
     }
-    let (w, h) = (cfa.w, cfa.h);
     let mut found = Vec::new();
+    // Whether each place of a row stands out from the four beside it, which turns
+    // nearly all away.
+    let n = w - 4;
+    let mut alone = vec![0u32; n];
     for y in 2..h.saturating_sub(2) {
-        for x in 2..w.saturating_sub(2) {
-            let i = y * w + x;
-            let v = cfa.d[i];
-            if v <= HOT_OVER {
+        let i = y * w + 2;
+        let at = |i: usize| &cfa.d[i..][..n];
+        let (here, left, right, up, down) = (at(i), at(i - 1), at(i + 1), at(i - w), at(i + w));
+        for x in 0..n {
+            let most = (here[x] - HOT_OVER) / HOT_TIMES;
+            alone[x] = u32::from((here[x] > HOT_OVER) & (left[x] < most) & (right[x] < most)
+                                 & (up[x] < most) & (down[x] < most));
+        }
+        for (k, some) in alone.chunks(64).enumerate() {
+            if some.iter().fold(0, |a, b| a | b) == 0 {
                 continue;
             }
-            let most = (v - HOT_OVER) / HOT_TIMES;
-            // Most are turned away by the first few.
-            let beside = [i - 1, i + 1, i - w, i + w, i - w - 1, i - w + 1, i + w - 1, i + w + 1];
-            let own = [i - 2, i + 2, i - 2 * w, i + 2 * w,
-                       i - 2 * w - 2, i - 2 * w + 2, i + 2 * w - 2, i + 2 * w + 2];
-            if beside.iter().chain(&own).all(|k| cfa.d[*k] < most) {
-                let mut near = own.map(|k| cfa.d[k]);
-                near.sort_by(f32::total_cmp);
-                found.push((i, 0.5 * (near[3] + near[4])));
+            for (x, _) in some.iter().enumerate().filter(|(_, s)| **s != 0) {
+                let i = i + 64 * k + x;
+                let most = (cfa.d[i] - HOT_OVER) / HOT_TIMES;
+                let corners = [i - w - 1, i - w + 1, i + w - 1, i + w + 1];
+                let own = [i - 2, i + 2, i - 2 * w, i + 2 * w,
+                           i - 2 * w - 2, i - 2 * w + 2, i + 2 * w - 2, i + 2 * w + 2];
+                if corners.iter().chain(&own).all(|k| cfa.d[*k] < most) {
+                    found.push((i, kit::median(&own.map(|k| cfa.d[k]))));
+                }
             }
         }
     }
@@ -748,14 +752,12 @@ const REACH: usize = 6;
 /// where an edge is as far from the bright side as from the dark one.
 pub fn demosaic(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usize, h: usize) -> Image {
     // Past the sensor's edge it is mirrored, which keeps the colours in step.
-    let mirror = |i: i64, n: usize| -> usize {
-        let last = n as i64 - 1;
-        let i = i.abs();
-        (if i > last { 2 * last - i } else { i }).clamp(0, last) as usize
-    };
-    let (bw, reach) = (w + 2 * REACH, REACH as i64);
-    let columns: Vec<usize> = (0..bw).map(|x| mirror((x0 + x) as i64 - reach, cfa.w)).collect();
+    let (bw, reach) = (w + 2 * REACH, REACH as isize);
+    let columns: Vec<usize> = (0..bw).map(|x| kit::reflect((x0 + x) as isize - reach, cfa.w)).collect();
     let mut out = Image::new(w, h);
+    let mut strip_of = Strip::new(bw, STRIP + 2 * REACH);
+    // The colour the row has beside green, and the one it has not.
+    let (mut beside, mut other) = (vec![0f32; w], vec![0f32; w]);
     for (strip, rows) in out.d.chunks_mut(STRIP * w * 3).enumerate() {
         let top = strip * STRIP;
         let bh = rows.len() / (w * 3) + 2 * REACH;
@@ -763,98 +765,142 @@ pub fn demosaic(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usize, h: u
         let phase: [[usize; 2]; 2] = std::array::from_fn(|y| std::array::from_fn(|x| {
             pattern.color_at(y0 + top + y, x0 + x)
         }));
-        let mut root = vec![0f32; bw * bh];
-        for (y, row) in root.chunks_exact_mut(bw).enumerate() {
-            let from = &cfa.d[mirror((y0 + top + y) as i64 - reach, cfa.h) * cfa.w..][..cfa.w];
+        // Where green is in each of two rows.
+        let greens = phase.map(|row| usize::from(row[0] != 1));
+        for (y, row) in strip_of.root[..bw * bh].chunks_exact_mut(bw).enumerate() {
+            let from = &cfa.d[kit::reflect((y0 + top + y) as isize - reach, cfa.h) * cfa.w..][..cfa.w];
             for (v, x) in row.iter_mut().zip(&columns) {
-                let lifted = from[*x] + ROOT_FROM;
-                *v = lifted.abs().sqrt().copysign(lifted);
+                *v = from[*x] + ROOT_FROM;
+            }
+            for v in row.iter_mut() {
+                *v = v.abs().sqrt().copysign(*v);
             }
         }
-        let green = green_of(&root, &phase, bw, bh);
+        strip_of.find_green(greens, bh);
+        let Strip { root, green, less, .. } = &strip_of;
         for (y, line) in rows.chunks_exact_mut(w * 3).enumerate() {
             let y = y + REACH;
-            for (x, px) in line.chunks_exact_mut(3).enumerate() {
-                let x = x + REACH;
-                let i = y * bw + x;
-                let own = phase[y & 1][x & 1];
-                let off = |j: usize| green[j] - root[j];
-                let mut rgb = [0f32; 3];
-                rgb[1] = green[i];
-                for c in [0, 2] {
-                    rgb[c] = if own == c {
-                        root[i]
-                    } else if own != 1 {
-                        green[i] - 0.25 * (off(i - bw - 1) + off(i - bw + 1)
-                                           + off(i + bw - 1) + off(i + bw + 1))
-                    } else if phase[y & 1][(x + 1) & 1] == c {
-                        green[i] - 0.5 * (off(i - 1) + off(i + 1))
-                    } else {
-                        green[i] - 0.5 * (off(i - bw) + off(i + bw))
-                    };
-                }
-                for (v, r) in px.iter_mut().zip(rgb) {
-                    *v = r * r.abs() - ROOT_FROM;
-                }
+            let at = |dy: usize, dx: usize| &less[(y + dy - 1) * bw + REACH + dx - 1..][..w];
+            let (nw, n, ne) = (at(0, 0), at(0, 1), at(0, 2));
+            let (west, east) = (at(1, 0), at(1, 2));
+            let (sw, s, se) = (at(2, 0), at(2, 1), at(2, 2));
+            let green = &green[y * bw + REACH..][..w];
+            let root = &root[y * bw + REACH..][..w];
+            for x in 0..w {
+                let diagonal = green[x] - 0.25 * (nw[x] + ne[x] + sw[x] + se[x]);
+                let across = green[x] - 0.5 * (west[x] + east[x]);
+                let down = green[x] - 0.5 * (n[x] + s[x]);
+                let is_green = x & 1 == greens[y & 1];
+                beside[x] = if is_green { across } else { root[x] };
+                other[x] = if is_green { down } else { diagonal };
+            }
+            let (red, blue) = if phase[y & 1][1 - greens[y & 1]] == 0 { (&beside, &other) }
+                              else { (&other, &beside) };
+            let light = |r: f32| r * r.abs() - ROOT_FROM;
+            for (((px, r), g), b) in line.as_chunks_mut::<3>().0.iter_mut().zip(red).zip(green).zip(blue) {
+                *px = [light(*r), light(*g), light(*b)];
             }
         }
     }
     out
 }
 
-/// The green everywhere in a strip, `w` by `h`, of which the outer `REACH` is
-/// only there to be read.
-fn green_of(root: &[f32], phase: &[[usize; 2]; 2], w: usize, h: usize) -> Vec<f32> {
-    // Green less the other colour, along the rows and along the columns.
-    let along = |step: usize| -> Vec<f32> {
-        let mut d = vec![0f32; w * h];
-        for y in 2..h - 2 {
-            for x in 2..w - 2 {
-                let i = y * w + x;
-                let guess = 0.5 * (root[i - step] + root[i] + root[i + step])
-                    - 0.25 * (root[i - 2 * step] + root[i + 2 * step]);
-                d[i] = if phase[y & 1][x & 1] == 1 { root[i] - guess } else { guess - root[i] };
+/// What a strip is demosaiced in, kept from one strip to the next. The outer
+/// `REACH` is only there to be read.
+struct Strip {
+    w: usize,
+    root: Vec<f32>,
+    /// Green less the other colour, along the rows and along the columns, and how
+    /// much that changes along its own way.
+    across: Vec<f32>,
+    down: Vec<f32>,
+    by_row: Vec<f32>,
+    by_column: Vec<f32>,
+    /// Green everywhere, and it less what the sensor read.
+    green: Vec<f32>,
+    less: Vec<f32>,
+    room: [Vec<f32>; 2],
+}
+
+impl Strip {
+    fn new(w: usize, h: usize) -> Strip {
+        let plane = || vec![0f32; w * h];
+        Strip { w, root: plane(), across: plane(), down: plane(), by_row: plane(),
+                by_column: plane(), green: plane(), less: plane(), room: [plane(), plane()] }
+    }
+
+    /// The green of the strip's first `h` rows, from their square roots.
+    fn find_green(&mut self, greens: [usize; 2], h: usize) {
+        let (w, n) = (self.w, self.w * h);
+        let Strip { root, across, down, by_row, by_column, green, less, room, .. } = self;
+        let root = &root[..n];
+        less_other(across, root, greens, w, 1);
+        less_other(down, root, greens, w, w);
+        change(by_row, room, &across[..n], w, 1);
+        change(by_column, room, &down[..n], w, w);
+        green[..n].copy_from_slice(root);
+        let m = w - 2 * (REACH - 1);
+        for y in REACH - 1..h - REACH + 1 {
+            let i = y * w + REACH - 1;
+            let [a0, a1, a2, a3, a4] = five(across, i, 1, m);
+            let [d0, d1, d2, d3, d4] = five(down, i, w, m);
+            let (by_row, by_column, root) = (&by_row[i..][..m], &by_column[i..][..m], &root[i..][..m]);
+            let out = &mut green[i..][..m];
+            for x in 0..m {
+                let weight = |c: f32| 1.0 / ((c + 1e-4) * (c + 1e-4));
+                let (r, c) = (weight(by_row[x]), weight(by_column[x]));
+                let along_row = 0.125 * (a0[x] + 2.0 * (a1[x] + a2[x] + a3[x]) + a4[x]);
+                let along_column = 0.125 * (d0[x] + 2.0 * (d1[x] + d2[x] + d3[x]) + d4[x]);
+                let found = root[x] + (r * along_row + c * along_column) / (r + c);
+                out[x] = if (x + REACH - 1) & 1 == greens[y & 1] { root[x] } else { found };
             }
         }
-        d
-    };
-    let (across, down) = (along(1), along(w));
-    // How much that changes along its own way, over five by five.
-    let change = |d: &[f32], step: usize| -> Vec<f32> {
-        let mut g = vec![0f32; w * h];
-        for i in step..w * h - step {
-            g[i] = (d[i - step] - d[i + step]).abs();
-        }
-        let mut rows = vec![0f32; w * h];
-        for y in 0..h {
-            for x in 2..w - 2 {
-                let i = y * w + x;
-                rows[i] = g[i - 2] + g[i - 1] + g[i] + g[i + 1] + g[i + 2];
-            }
-        }
-        let mut sum = vec![0f32; w * h];
-        for i in 2 * w..w * (h - 2) {
-            sum[i] = rows[i - 2 * w] + rows[i - w] + rows[i] + rows[i + w] + rows[i + 2 * w];
-        }
-        sum
-    };
-    let (by_row, by_column) = (change(&across, 1), change(&down, w));
-    let smooth = |d: &[f32], i: usize, step: usize| {
-        0.125 * (d[i - 2 * step] + 2.0 * (d[i - step] + d[i] + d[i + step]) + d[i + 2 * step])
-    };
-    let mut green = root.to_vec();
-    for y in REACH - 1..h - REACH + 1 {
-        for x in REACH - 1..w - REACH + 1 {
-            if phase[y & 1][x & 1] == 1 {
-                continue;
-            }
-            let i = y * w + x;
-            let weight = |c: f32| 1.0 / ((c + 1e-4) * (c + 1e-4));
-            let (r, c) = (weight(by_row[i]), weight(by_column[i]));
-            green[i] = root[i] + (r * smooth(&across, i, 1) + c * smooth(&down, i, w)) / (r + c);
+        for ((l, g), r) in less.iter_mut().zip(&green[..n]).zip(root) {
+            *l = g - r;
         }
     }
-    green
+}
+
+/// Five runs of `m` values, `step` apart, the middle one from `i`.
+fn five(d: &[f32], i: usize, step: usize, m: usize) -> [&[f32]; 5] {
+    std::array::from_fn(|k| &d[i + k * step - 2 * step..][..m])
+}
+
+/// Green less the other colour, along a `step`.
+fn less_other(out: &mut [f32], root: &[f32], greens: [usize; 2], w: usize, step: usize) {
+    let m = w - 4;
+    for y in 2..root.len() / w - 2 {
+        let i = y * w + 2;
+        let [a, b, c, d, e] = five(root, i, step, m);
+        let out = &mut out[i..][..m];
+        for x in 0..m {
+            let guess = 0.5 * (b[x] + c[x] + d[x]) - 0.25 * (a[x] + e[x]);
+            out[x] = if x & 1 == greens[y & 1] { c[x] - guess } else { guess - c[x] };
+        }
+    }
+}
+
+/// How much `d` changes along a `step`, over five by five.
+fn change(out: &mut [f32], [g, rows]: &mut [Vec<f32>; 2], d: &[f32], w: usize, step: usize) {
+    let n = d.len();
+    let (from, to) = (&d[..n - 2 * step], &d[2 * step..]);
+    for ((g, a), b) in g[step..].iter_mut().zip(from).zip(to) {
+        *g = (a - b).abs();
+    }
+    g[..step].fill(0.0);
+    g[n - step..n].fill(0.0);
+    let m = w - 4;
+    for i in (2..n).step_by(w) {
+        let [a, b, c, d, e] = five(g, i, 1, m);
+        for (x, v) in rows[i..][..m].iter_mut().enumerate() {
+            *v = a[x] + b[x] + c[x] + d[x] + e[x];
+        }
+    }
+    let m = n - 4 * w;
+    let [a, b, c, d, e] = five(rows, 2 * w, w, m);
+    for (x, v) in out[2 * w..][..m].iter_mut().enumerate() {
+        *v = a[x] + b[x] + c[x] + d[x] + e[x];
+    }
 }
 
 // Orientation

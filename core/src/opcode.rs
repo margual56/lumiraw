@@ -84,6 +84,9 @@ fn gain_map(body: &[u8]) -> Option<GainMap> {
                    origin, map_planes, gains })
 }
 
+/// See `GainMap::place`.
+pub type Place = (usize, usize, f32);
+
 impl GainMap {
     /// The gain of a photosite of the active area, `w` by `h`, for one of its
     /// components; none where the map says nothing of it.
@@ -93,17 +96,35 @@ impl GainMap {
             || (y - top) % self.pitch[0] != 0 || (x - left) % self.pitch[1] != 0 {
             return None;
         }
-        let place = |i: usize, size: usize, k: usize| {
-            let last = (self.points[k] - 1) as f64;
-            let at = ((i as f64 + 0.5) / size as f64 - self.origin[k]) / self.spacing[k];
-            let at = if at.is_finite() { at.clamp(0.0, last) } else { 0.0 };
-            (at as usize, (at as usize + 1).min(last as usize), at.fract() as f32)
-        };
-        let ((y0, y1, fy), (x0, x1, fx)) = (place(y, h, 0), place(x, w, 1));
+        Some(self.between(self.place(y, h, 0), self.place(x, w, 1), plane))
+    }
+
+    /// Where a row (0) or a column (1) of the active area is on the grid: the points
+    /// before and after it, and how far between them.
+    pub fn place(&self, i: usize, size: usize, k: usize) -> Place {
+        let last = (self.points[k] - 1) as f64;
+        let at = ((i as f64 + 0.5) / size as f64 - self.origin[k]) / self.spacing[k];
+        let at = if at.is_finite() { at.clamp(0.0, last) } else { 0.0 };
+        (at as usize, (at as usize + 1).min(last as usize), at.fract() as f32)
+    }
+
+    fn between(&self, (y0, y1, fy): Place, (x0, x1, fx): Place, plane: usize) -> f32 {
         let c = (plane - self.planes.start).min(self.map_planes - 1);
         let gain = |y: usize, x: usize| self.gains[(y * self.points[1] + x) * self.map_planes + c];
         let across = |y: usize| gain(y, x0) + (gain(y, x1) - gain(y, x0)) * fx;
-        Some(across(y0) + (across(y1) - across(y0)) * fy)
+        across(y0) + (across(y1) - across(y0)) * fy
+    }
+
+    /// Multiply `out` by the gains of a row of a mosaic, whose columns are at `columns`.
+    pub fn row(&self, y: usize, h: usize, columns: &[Place], out: &mut [f32]) {
+        let [top, left, bottom, right] = self.area;
+        if y < top || y >= bottom || !self.planes.contains(&0) || (y - top) % self.pitch[0] != 0 {
+            return;
+        }
+        let at = self.place(y, h, 0);
+        for x in (left..right.min(out.len())).step_by(self.pitch[1]) {
+            out[x] *= self.between(at, columns[x], 0);
+        }
     }
 }
 
@@ -144,6 +165,19 @@ mod tests {
         assert!((at(5, 4).unwrap() - (1.0 + 2.0 * 0.55)).abs() < 1e-6);
         assert!((at(1, 0).unwrap() - 1.3).abs() < 1e-6);
         assert_eq!(maps[0].at(5, 4, 1, 10, 10), None, "another plane");
+    }
+
+    #[test]
+    fn a_row_is_given_what_each_of_its_photosites_is() {
+        let map = &gain_maps(&list())[0];
+        let columns: Vec<_> = (0..12).map(|x| map.place(x, 10, 1)).collect();
+        for y in 0..12 {
+            let mut row = [2.0f32; 12];
+            map.row(y, 10, &columns, &mut row);
+            for (x, v) in row.iter().enumerate() {
+                assert_eq!(*v, 2.0 * map.at(x, y, 0, 10, 10).unwrap_or(1.0), "{x} {y}");
+            }
+        }
     }
 
     #[test]

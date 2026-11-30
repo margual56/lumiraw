@@ -1452,31 +1452,47 @@ const FRINGE_EDGE: (f32, f32) = (0.03, 0.10);
 /// far more purple than what is around them, which a purple thing is not. How
 /// much of the frame it took it from.
 fn defringe(lightness: &Plane, a: &mut Plane, b: &mut Plane, long_edge: usize) -> f32 {
+    // Less than this is no fringe.
+    const LEAST: f32 = 0.02;
     let mut purple = Plane::new(a.w, a.h);
-    for (i, p) in purple.d.iter_mut().enumerate() {
-        let near = a.d[i] * PURPLE_HUE.0 + b.d[i] * PURPLE_HUE.1;
-        if near > 0.02 {
-            let chroma = a.d[i].hypot(b.d[i]);
+    let mut any = false;
+    for ((p, a), b) in purple.d.iter_mut().zip(&a.d).zip(&b.d) {
+        let near = a * PURPLE_HUE.0 + b * PURPLE_HUE.1;
+        if near > LEAST {
+            let chroma = a.hypot(*b);
             *p = chroma * kit::smoothstep(PURPLE_REACH.0, PURPLE_REACH.1, near / chroma);
+            any |= *p > LEAST;
         }
     }
+    if !any {
+        return 0.0;
+    }
     let radius = (long_edge / FRINGE_ACROSS).max(2);
-    let around = kit::box_blur(&purple, radius);
+    // How much of its colour each pixel has over what is around it.
+    let mut over = kit::box_blur(&purple, radius);
+    any = false;
+    for (o, p) in over.d.iter_mut().zip(&purple.d) {
+        // At the edge of a purple thing half of what is around is it.
+        let excess = p - 2.0 * *o;
+        let is = excess > LEAST;
+        any |= is;
+        *o = if is { (excess / p).min(1.0) } else { 0.0 };
+    }
+    // Before the next one: a full-size frame has room for few planes.
+    drop(purple);
+    if !any {
+        return 0.0;
+    }
     let light = kit::box_blur(lightness, radius);
     let mut taken = 0usize;
-    for i in 0..purple.d.len() {
-        // At the edge of a purple thing half of what is around is it.
-        let excess = purple.d[i] - 2.0 * around.d[i];
-        if excess <= 0.02 {
-            continue;
-        }
+    for (i, over) in over.d.iter().enumerate().filter(|(_, o)| **o > 0.0) {
         let edge = kit::smoothstep(FRINGE_EDGE.0, FRINGE_EDGE.1, light.d[i] - lightness.d[i]);
-        let keep = 1.0 - edge * (excess / purple.d[i]).min(1.0);
+        let keep = 1.0 - edge * over;
         taken += usize::from(keep < 0.7);
         a.d[i] *= keep;
         b.d[i] *= keep;
     }
-    taken as f32 / purple.d.len().max(1) as f32
+    taken as f32 / over.d.len().max(1) as f32
 }
 
 /// The hue bright blues lean from most, 235° in Oklab, as its cosine and sine.

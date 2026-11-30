@@ -144,8 +144,25 @@ impl Raw {
         self.gains.iter().filter_map(|m| m.at(x, y, c, w, h)).product()
     }
 
-    pub fn has_gains(&self) -> bool {
-        !self.gains.is_empty()
+    /// `gain_at` for every photosite of a mosaic. Where a column is on each map's
+    /// grid is worked out once.
+    pub fn even_out(&self, mosaic: &mut Plane) {
+        if self.gains.is_empty() {
+            return;
+        }
+        let (x0, y0, w, h) = self.active;
+        let columns: Vec<Vec<_>> = self.gains.iter()
+            .map(|m| (0..mosaic.w - x0).map(|x| m.place(x, w, 1)).collect()).collect();
+        let mut gains = vec![1f32; mosaic.w - x0];
+        for (y, row) in mosaic.d.chunks_exact_mut(mosaic.w).skip(y0).enumerate() {
+            gains.fill(1.0);
+            for (map, columns) in self.gains.iter().zip(&columns) {
+                map.row(y, h, columns, &mut gains);
+            }
+            for (v, g) in row[x0..].iter_mut().zip(&gains) {
+                *v *= g;
+            }
+        }
     }
 
     /// `normalised` for every photosite of a mosaic. The levels repeat over a

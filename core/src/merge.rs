@@ -300,12 +300,14 @@ const GHOST_PROBE_SIGMAS: f32 = 10.0;
 // `ghost_tolerance`.
 const GHOST_FLOOR_EV: f32 = 0.25;
 /// The neighbourhood two frames are compared over (a box's radius, at half
-/// size, one pixel for this many across), how far apart in stops they may be there before one is put down to
-/// something else and where it no longer counts at all, and how much of the
-/// neighbourhood may be clipped before its light is only a lower bound.
+/// size, one pixel for this many across), how far apart in stops they may be
+/// there before one is put down to something else and where it no longer counts
+/// at all, and the share of the lower of their ceilings both are cut off at.
 const AGREE_ACROSS: usize = 1500;
 const AGREE_EV: (f32, f32) = (0.5, 1.0);
-const AGREE_CLIP: f32 = 0.02;
+const AGREE_CAP: f32 = 0.8;
+/// The least of the reference's noise a brighter frame is taken to have.
+const AGREE_LEAST: f32 = 0.25;
 /// What power of its agreement a reading counts by: a frame given sixteen times
 /// the reference's light counts sixteen times as much, and one that is nearly
 /// always wrong about a place must not outvote the reference there.
@@ -537,7 +539,7 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
 
     // Where each frame was looking at what the reference was, unless movement
     // is to be let through.
-    let agreed = (options.deghost != Some(0.0)).then(|| Blurred::of(&frames[reference]));
+    let deghosting = options.deghost != Some(0.0);
 
     // The frames given the least light, which clip last: where one of these is
     // clipped, the light was at least its ceiling, and a frame that read less
@@ -550,8 +552,8 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
     for (j, frame) in frames.iter().enumerate() {
         let warp = warps[j];
         let src_px = frame.linear.px();
-        let agrees = agreed.as_ref().filter(|_| j != reference)
-            .map(|b| b.agreement(&Blurred::of(frame), &warp, scale[j], (w, h)));
+        let agrees = (deghosting && j != reference)
+            .then(|| agreement(&frames[reference], frame, &warp, scale[j]));
         if let Some(a) = &agrees {
             aside.resize(a.d.len(), false);
             for (seen, v) in aside.iter_mut().zip(&a.d) {
@@ -590,7 +592,7 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
                 }
             }
         }
-        if scale[j] >= SAME_EXPOSURE * dimmest {
+        if scale[j] >= SAME_EXPOSURE * dimmest || j == reference {
             last_to_clip.push((j, agrees));
         }
     }
@@ -744,56 +746,51 @@ fn agree_radius(w: usize) -> usize {
     (w / AGREE_ACROSS).min(4)
 }
 
-/// A frame's light at half size, a little blurred so that its noise averages
-/// out, and how much of each neighbourhood was clipped.
-struct Blurred {
-    light: kit::Plane,
-    clip: kit::Plane,
+/// A frame's light at half size, given `scale` to the reference's and cut off at
+/// `cap`, a little blurred so that its noise averages out. Two frames cut off at
+/// the lower of their ceilings read a lamp both of them hold, or one of them
+/// clipped, alike, so that clipping is no disagreement.
+fn capped_light(frame: &Frame, scale: f32, cap: f32) -> kit::Plane {
+    let img = &frame.linear;
+    let mut light = kit::Plane::new((img.w / 2).max(1), (img.h / 2).max(1));
+    for y in 0..light.h {
+        for x in 0..light.w {
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let at = (2 * y + dy).min(img.h - 1) * img.w + (2 * x + dx).min(img.w - 1);
+                let px = img.px()[at];
+                light.d[y * light.w + x] += 0.25 * if frame.fullness(at, px) >= TRUSTED_HIGH {
+                    cap
+                } else {
+                    (px[0].max(px[1]).max(px[2]).max(0.0) * scale).min(cap)
+                };
+            }
+        }
+    }
+    let radius = agree_radius(light.w);
+    kit::box_blur(&light, radius)
 }
 
-impl Blurred {
-    fn of(frame: &Frame) -> Blurred {
-        let img = &frame.linear;
-        let (w, h) = ((img.w / 2).max(1), (img.h / 2).max(1));
-        let (mut light, mut clip) = (kit::Plane::new(w, h), kit::Plane::new(w, h));
-        for y in 0..h {
-            for x in 0..w {
-                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    let at = (2 * y + dy).min(img.h - 1) * img.w + (2 * x + dx).min(img.w - 1);
-                    let px = img.px()[at];
-                    light.d[y * w + x] += 0.25 * px[0].max(px[1]).max(px[2]).max(0.0);
-                    if frame.fullness(at, px) >= TRUSTED_HIGH {
-                        clip.d[y * w + x] += 0.25;
-                    }
-                }
-            }
+/// How far `other`, given `scale` to the light of the reference and placed by
+/// `warp`, was looking at the same thing, 0..1, at half size.
+fn agreement(reference: &Frame, other: &Frame, warp: &Warp, scale: f32) -> kit::Plane {
+    let (w, h) = (reference.linear.w, reference.linear.h);
+    let cap = AGREE_CAP * scale.min(1.0);
+    let (mine, theirs) = (capped_light(reference, 1.0, cap), capped_light(other, scale, cap));
+    let mut out = kit::Plane::new(mine.w, mine.h);
+    let stops = |v: f32| (v + NOISE_FLOOR * scale.clamp(AGREE_LEAST, 1.0)).log2();
+    for y in 0..out.h {
+        for x in 0..out.w {
+            let Some((sx, sy)) = warp.source((2 * x).min(w - 1), (2 * y).min(h - 1), w, h)
+                else { continue };
+            let i = y * out.w + x;
+            let k = (sy / 2).min(out.h - 1) * out.w + (sx / 2).min(out.w - 1);
+            let odds = (stops(theirs.d[k]) - stops(mine.d[i])).abs();
+            out.d[i] = 1.0 - kit::smoothstep(AGREE_EV.0, AGREE_EV.1, odds);
         }
-        Blurred { light: kit::box_blur(&light, agree_radius(w)), clip: kit::box_blur(&clip, agree_radius(w)) }
     }
-
-    /// How far `other`, given `scale` to the light of this one, the reference,
-    /// and placed by `warp`, was looking at the same thing, 0..1. A reading
-    /// with clipping in it says the light was at least that, and one in the
-    /// noise at most that, so neither is at odds with every other one.
-    fn agreement(&self, other: &Blurred, warp: &Warp, scale: f32, (w, h): (usize, usize))
-                 -> kit::Plane {
-        let mut out = kit::Plane::new(self.light.w, self.light.h);
-        for y in 0..out.h {
-            for x in 0..out.w {
-                let Some((sx, sy)) = warp.source((2 * x).min(w - 1), (2 * y).min(h - 1), w, h)
-                    else { continue };
-                let i = y * out.w + x;
-                let k = (sy / 2).min(out.h - 1) * out.w + (sx / 2).min(out.w - 1);
-                let stops = |v: f32| (v + NOISE_FLOOR).log2();
-                let over = stops(other.light.d[k] * scale) - stops(self.light.d[i]);
-                let odds = if over > 0.0 && self.clip.d[i] > AGREE_CLIP
-                    || over < 0.0 && other.clip.d[k] > AGREE_CLIP { 0.0 } else { over.abs() };
-                out.d[i] = 1.0 - kit::smoothstep(AGREE_EV.0, AGREE_EV.1, odds);
-            }
-        }
-        // Handed over gradually, rather than along the edge of a patch.
-        kit::box_blur(&out, agree_radius(out.w))
-    }
+    // Handed over gradually, rather than along the edge of a patch.
+    let radius = agree_radius(out.w);
+    kit::box_blur(&out, radius)
 }
 
 /// How far apart two readings of the same pixel are, in stops.

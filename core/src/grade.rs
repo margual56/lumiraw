@@ -166,8 +166,8 @@ pub struct Decisions {
 
 impl Default for Decisions {
     fn default() -> Self {
-        Decisions { wb: None, exposure: 1.0, tone: (1.0, 0.0), bright: None, release: Release { knee: 0.0, gain: 0.0 },
-                    opening: Opening { knee: 0.0, gain: 0.0, unseen: 0.0 }, levels: None,
+        Decisions { wb: None, exposure: 1.0, tone: (1.0, 0.0), bright: None, release: Release::default(),
+                    opening: Opening::default(), levels: None,
                     contrast: (0.0, 0.5), vibrance: 1.0, air: None, held_back: 0.0,
                     lift: (0.0, 0.0, 0.0) }
     }
@@ -667,7 +667,7 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
         let q = kit::percentiles(&sample, &[(analyze::CRUSH_BUDGET * 100.0) as f64, 55.0, 99.5,
                                             SHOULDER_FITS_PCT, RELEASE_WIDE_PCT,
                                             OPENING_PCT]);
-        let (low, middle, high) = (q[0], q[1], q[2]);
+        let (low, middle, high, bright, wide, dark) = (q[0], q[1], q[2], q[3], q[4], q[5]);
         let mut anchor = middle;
         // The stops the highlight guard held the exposure back are given back
         // to the middle of the frame here, so a room is not left dark for its
@@ -693,11 +693,12 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
         // shoulder is fitted to the brightest of it, and an HDR picture's
         // release to the middle, the bright tenth and the brightest.
         let squeezed = |v: f32| anchor + (v - anchor) * factor;
-        d.bright = p.keep_highlights.then_some(squeezed(q[3]));
+        d.bright = p.keep_highlights.then_some(squeezed(bright));
         let given = if p.keep_highlights { d.lift.0 } else { 0.0 };
-        d.opening = Opening::fitting(squeezed(middle) + given, squeezed(q[5]) + given,
-                                     unseen_light(p, d.exposure), p.open_shadows);
-        d.release = Release::fitting([middle, q[4], q[3]].map(|v| squeezed(v) + given), factor);
+        let shown = |v: f32| squeezed(v) + given;
+        d.opening = Opening::fitting(shown(middle), shown(dark), unseen_light(p, d.exposure),
+                                     p.open_shadows);
+        d.release = Release::fitting([middle, wide, bright].map(shown), factor);
         anchor
     };
     d.tone = (factor, anchor);
@@ -718,7 +719,8 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
     };
     report.add("tone mapping", info);
     if factor >= 0.995 && (detail_boost - 1.0).abs() < 1e-3 && given <= 0.0
-        && shoulder.is_none() && held.is_none() && d.opening.gain <= 0.0 && (range == Range::Sdr || release.gain <= 0.0) {
+        && shoulder.is_none() && held.is_none() && d.opening.gain <= 0.0
+        && (range == Range::Sdr || release.gain <= 0.0) {
         return factor;
     }
     let ceiling = HeldCeiling::new(range);
@@ -785,9 +787,8 @@ const TONE_FLOOR: f32 = 0.45;
 /// highlights when it gives back what the highlight guard held back.
 const HELD_FLOOR: f32 = 0.65;
 
-/// The scene light, after exposure, that an ordinary screen and an HDR one
-/// show alike: about a white sheet of paper's. Below it the two pictures are
-/// the same; what is brighter than it is what HDR has room for.
+/// The scene light, after exposure, where the HDR curve leaves the ordinary
+/// one: about a white sheet of paper's.
 const HDR_KNEE: f32 = 0.5;
 
 /// The dark tenth of the frame, which `Opening` is fitted to.
@@ -811,8 +812,8 @@ fn unseen_light(p: &Preset, exposure: f32) -> f32 {
     (p.bracket_floor * exposure).max(1e-12).log2() - UNSEEN_STOPS
 }
 
-/// How much of its colour noise an opened shadow has taken out, and the
-/// lightness (Oklab) from and to which it is one.
+/// How much of its colour noise an opened shadow has taken out, in full below
+/// the first lightness (Oklab) and fading to none at the second.
 const OPENED_CHROMA: f32 = 0.9;
 const OPENED_BELOW: (f32, f32) = (0.3, 0.5);
 
@@ -820,7 +821,7 @@ const OPENED_BELOW: (f32, f32) = (0.3, 0.5);
 /// light, below the middle of the frame: nothing at `knee` (log2), smooth
 /// through it, and further down closer together by `gain`, with the detail
 /// put back on top like everywhere else.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Opening {
     knee: f32,
     gain: f32,
@@ -839,7 +840,7 @@ impl Opening {
 
     #[inline]
     fn apply(&self, level: f32, light: f32) -> f32 {
-        if level >= self.knee || light <= self.unseen {
+        if self.gain <= 0.0 || level >= self.knee || light <= self.unseen {
             return level;
         }
         level + bend(self.knee - level, self.gain)
@@ -876,7 +877,7 @@ const RELEASE_CONTRAST: f32 = 1.25;
 /// of the frame: untouched at `knee` (log2), smooth through it, and past it as
 /// far apart as the scene was, or a little further where that leaves the
 /// highlights short of what an HDR screen is for.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Release {
     knee: f32,
     gain: f32,
@@ -1228,7 +1229,7 @@ pub fn filmic_hdr(img: &mut Image, clip: Option<&[u8]>) {
         let out = filmic_px(*px, Range::Hdr, curve_hdr);
         let doubt = clip.map_or(0.0, |c| c[i] as f32 / 255.0);
         // Below where the ordinary curve starts to bleach, the two are one.
-        if doubt <= 0.0 && px[0].max(px[1]).max(px[2]) < HDR_BLEACHES {
+        if doubt <= 0.0 && px[0].max(px[1]).max(px[2]) < BLEACHES_FROM {
             *px = out;
             continue;
         }
@@ -1284,7 +1285,7 @@ pub fn smooth_clipped(img: &mut Image, clip: &[u8]) {
 
 /// The scene level below which `filmic` bleaches nothing: its curve is under
 /// 0.55 there.
-const HDR_BLEACHES: f32 = 0.4;
+const BLEACHES_FROM: f32 = 0.4;
 
 /// `px`, at the lightness of `least` if it has less: bleaching a bright
 /// saturated colour gives it light its own hue does not have, and an HDR
@@ -1428,24 +1429,27 @@ fn denoise_skipped(on: bool, measured: f32) -> &'static str {
     if !on { "switched_off" } else if measured > 0.01 { "turned_down" } else { "clean_enough" }
 }
 
-/// The hue bright blues lean from most (Oklab, 235°, as its cosine and sine), how
-/// far from it they still do (50°, as a cosine), how far they are turned back
-/// there (8°), and the lightness from and to which a blue is a bright one.
+/// The hue bright blues lean from most, 235° in Oklab, as its cosine and sine.
 const BLUE_HUE: (f32, f32) = (-0.573_576, -0.819_152);
+/// How far from it they still lean, 50°, as a cosine.
 const BLUE_REACH: f32 = 0.642_788;
+/// How far they are turned back at most, 8°.
 const BLUE_TURN: f32 = 0.139_626;
+/// The lightness where the turn starts, and where it is full.
 const BLUE_LIGHT: (f32, f32) = (0.4, 0.75);
 
-/// A colour with the lean toward violet taken out of its bright blue. A curve
-/// on every channel, a camera's, turns a bright blue toward cyan; ours, which
-/// keeps the hue, leaves skies and water several degrees past where the camera's
-/// own pictures, and people editing the same raws, have them.
+/// A colour with the lean toward violet taken out of its bright blue. A
+/// camera's curve, on every channel, turns a bright blue toward cyan; ours keeps
+/// the hue, which leaves skies and water too violet.
 #[inline]
 fn truer_blue(l: f32, a: f32, b: f32) -> (f32, f32) {
     // How near the hue is, as a cosine: what is nowhere near is left as it is.
-    let chroma = (a * a + b * b).sqrt();
     let near = a * BLUE_HUE.0 + b * BLUE_HUE.1;
-    if near <= BLUE_REACH * chroma || l <= BLUE_LIGHT.0 {
+    if near <= 0.0 || l <= BLUE_LIGHT.0 {
+        return (a, b);
+    }
+    let chroma = (a * a + b * b).sqrt();
+    if near <= BLUE_REACH * chroma {
         return (a, b);
     }
     let turn = BLUE_TURN * kit::smoothstep(BLUE_REACH, 1.0, near / chroma)
@@ -1583,19 +1587,22 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
     let chroma_blend = with_user(auto_chroma, s.denoise, 0.95);
     if s.on("denoise_chroma") && chroma_blend > 0.01 {
         let radius = ((long_edge as f32 / 350.0).round() as usize).max(3);
-        let blend = chroma_blend;
         let [fa, fb] = kit::guided_filter_each(&light_new, [&a, &b], radius, 4e-4, 2);
         // Opened shadows bring their colour noise up with them.
         let opened = with_user(OPENED_CHROMA, s.denoise, 0.95);
-        let more = (opened - blend).max(0.0) * p.open_shadows;
+        let more = (opened - chroma_blend).max(0.0) * p.open_shadows;
         let (dark, light) = OPENED_BELOW;
         for i in 0..n {
-            let blend = blend + more * (1.0 - kit::smoothstep(dark, light, light_new.d[i]));
+            let blend = if more > 0.0 {
+                chroma_blend + more * (1.0 - kit::smoothstep(dark, light, light_new.d[i]))
+            } else {
+                chroma_blend
+            };
             a.d[i] = a.d[i] * (1.0 - blend) + fa.d[i] * blend;
             b.d[i] = b.d[i] * (1.0 - blend) + fb.d[i] * blend;
         }
         report.add("colour noise",
-            json!({"applied": true, "radius": radius, "blend": round_to(blend, 3),
+            json!({"applied": true, "radius": radius, "blend": round_to(chroma_blend, 3),
                    "measured": round_to(auto_chroma, 3), "user": round_to(s.denoise, 2)}));
     } else {
         report.skipped("colour noise", denoise_skipped(s.on("denoise_chroma"), auto_chroma),
@@ -1861,7 +1868,8 @@ pub fn process(mut img: Image, settings: &Settings, args: ProcessArgs, report: &
 
     step(&mut progress, &mut mark);
     apply_local_tone_map(&mut img, &thumb, settings, &p, long_edge, &mut d, frozen,
-                         vouched.as_ref().map(|v| v.held.as_slice()).filter(|h| !h.is_empty()), range, report);
+                         vouched.as_ref().map(|v| v.held.as_slice()).filter(|h| !h.is_empty()),
+                         range, report);
     // Local filters on the light as it will be shown, before the shoulder
     // rolls it off; see `local` for why not earlier.
     crate::local::apply_filters(&mut img, &settings.filters, frame, args.masks);

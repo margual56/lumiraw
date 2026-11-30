@@ -299,18 +299,20 @@ const GHOST_PROBE_SIGMAS: f32 = 10.0;
 // No threshold goes below this, whatever the arithmetic says: see
 // `ghost_tolerance`.
 const GHOST_FLOOR_EV: f32 = 0.25;
-/// The neighbourhood two frames are compared over (a box's radius, at half
-/// size, one pixel for this many across), how far apart in stops they may be
-/// there before one is put down to something else and where it no longer counts
-/// at all, and the share of the lower of their ceilings both are cut off at.
+/// The box two frames are compared over, at half size: its radius is one
+/// pixel for every this many across.
 const AGREE_ACROSS: usize = 1500;
+/// How far apart, in stops, two frames may be there: from the first a frame
+/// counts for less, and at the second for nothing.
 const AGREE_EV: (f32, f32) = (0.5, 1.0);
+/// Both are cut off at this share of the lower of their ceilings.
 const AGREE_CAP: f32 = 0.8;
+/// Under this a frame is taken to have been looking at something else.
+const AGREE_ASIDE: f32 = 0.5;
 /// The least of the reference's noise a brighter frame is taken to have.
 const AGREE_LEAST: f32 = 0.25;
-/// What power of its agreement a reading counts by: a frame given sixteen times
-/// the reference's light counts sixteen times as much, and one that is nearly
-/// always wrong about a place must not outvote the reference there.
+/// The power of its agreement a reading is weighted by, high enough that a
+/// much brighter frame which disagrees cannot outvote the reference.
 const AGREE_POWER: i32 = 8;
 /// What not agreeing costs a frame as the last resort for a pixel.
 const GHOST_LAST: f32 = 4.0;
@@ -537,27 +539,27 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
     let mut fallback = vec![0f32; n * 3];
     let mut fallback_score = vec![f32::MIN; n];
 
-    // Where each frame was looking at what the reference was, unless movement
-    // is to be let through.
+    // Zero lets movement through.
     let deghosting = options.deghost != Some(0.0);
 
-    // The frames given the least light, which clip last: where one of these is
-    // clipped, the light was at least its ceiling, and a frame that read less
-    // was not looking at the same thing.
+    // The reference, and the frames given the least light, which clip last: where
+    // one of these is clipped, the light was at least its ceiling, and a frame
+    // that read less was not looking at the same thing.
     let dimmest = scale.iter().cloned().fold(0.0f32, f32::max);
-    let mut last_to_clip = Vec::new();
+    let mut last_to_clip: Vec<(usize, Option<Vec<bool>>)> = Vec::new();
     // Where some frame was not looking at what the reference was, at half size.
     let mut aside: Vec<bool> = Vec::new();
+    let mut capped = None;
 
     for (j, frame) in frames.iter().enumerate() {
         let warp = warps[j];
         let src_px = frame.linear.px();
         let agrees = (deghosting && j != reference)
-            .then(|| agreement(&frames[reference], frame, &warp, scale[j]));
+            .then(|| agreement(&frames[reference], frame, &warp, scale[j], &mut capped));
         if let Some(a) = &agrees {
             aside.resize(a.d.len(), false);
             for (seen, v) in aside.iter_mut().zip(&a.d) {
-                *seen |= *v < 0.5;
+                *seen |= *v < AGREE_ASIDE;
             }
         }
         for y in 0..h {
@@ -593,9 +595,10 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
             }
         }
         if scale[j] >= SAME_EXPOSURE * dimmest || j == reference {
-            last_to_clip.push((j, agrees));
+            last_to_clip.push((j, agrees.map(|a| a.d.iter().map(|v| *v >= AGREE_ASIDE).collect())));
         }
     }
+    drop(capped);
 
     let mut out = Image::new(w, h);
     let mut uncovered = 0usize;
@@ -626,11 +629,14 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
             }
         }
     }
+    let (half_w, half_h) = ((w / 2).max(1), (h / 2).max(1));
     for (i, px) in out.px_mut().iter_mut().enumerate() {
+        let (x, y) = (i % w, i / w);
         let floor = last_to_clip.iter().filter_map(|(j, agrees)| {
             let frame = &frames[*j];
-            let (sx, sy) = warps[*j].source(i % w, i / w, w, h)?;
-            if agreed_at(agrees, i % w, i / w) < 0.5 {
+            let (sx, sy) = warps[*j].source(x, y, w, h)?;
+            let half = (y / 2).min(half_h - 1) * half_w + (x / 2).min(half_w - 1);
+            if agrees.as_ref().is_some_and(|a| !a[half]) {
                 return None;
             }
             let at = sy * w + sx;
@@ -644,6 +650,7 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
             *px = px.map(|v| v.max(floor));
         }
     }
+    drop(last_to_clip);
     notes.uncovered = uncovered as f32 / n as f32;
 
     // What the sensor's own noise looks like in this frame, which is what the
@@ -766,31 +773,44 @@ fn capped_light(frame: &Frame, scale: f32, cap: f32) -> kit::Plane {
             }
         }
     }
-    let radius = agree_radius(light.w);
-    kit::box_blur(&light, radius)
+    kit::box_blur(&light, agree_radius(light.w))
 }
 
 /// How far `other`, given `scale` to the light of the reference and placed by
 /// `warp`, was looking at the same thing, 0..1, at half size.
-fn agreement(reference: &Frame, other: &Frame, warp: &Warp, scale: f32) -> kit::Plane {
+/// `capped` keeps the reference's light for the next frame with the same ceiling.
+fn agreement(reference: &Frame, other: &Frame, warp: &Warp, scale: f32,
+             capped: &mut Option<(f32, kit::Plane)>) -> kit::Plane {
     let (w, h) = (reference.linear.w, reference.linear.h);
     let cap = AGREE_CAP * scale.min(1.0);
-    let (mine, theirs) = (capped_light(reference, 1.0, cap), capped_light(other, scale, cap));
+    if capped.as_ref().is_none_or(|(at, _)| *at != cap) {
+        // The one before it goes before the new one is made.
+        *capped = None;
+        *capped = Some((cap, capped_light(reference, 1.0, cap)));
+    }
+    let mine = &capped.as_ref().unwrap().1;
+    let theirs = capped_light(other, scale, cap);
     let mut out = kit::Plane::new(mine.w, mine.h);
-    let stops = |v: f32| (v + NOISE_FLOOR * scale.clamp(AGREE_LEAST, 1.0)).log2();
+    let noise = NOISE_FLOOR * scale.clamp(AGREE_LEAST, 1.0);
     for y in 0..out.h {
         for x in 0..out.w {
             let Some((sx, sy)) = warp.source((2 * x).min(w - 1), (2 * y).min(h - 1), w, h)
                 else { continue };
             let i = y * out.w + x;
             let k = (sy / 2).min(out.h - 1) * out.w + (sx / 2).min(out.w - 1);
-            let odds = (stops(theirs.d[k]) - stops(mine.d[i])).abs();
+            let (a, b) = (theirs.d[k] + noise, mine.d[i] + noise);
+            // Most agree by far, which needs no logarithm to tell.
+            if a < 1.41 * b && b < 1.41 * a {
+                out.d[i] = 1.0;
+                continue;
+            }
+            let odds = (a.log2() - b.log2()).abs();
             out.d[i] = 1.0 - kit::smoothstep(AGREE_EV.0, AGREE_EV.1, odds);
         }
     }
+    drop(theirs);
     // Handed over gradually, rather than along the edge of a patch.
-    let radius = agree_radius(out.w);
-    kit::box_blur(&out, radius)
+    kit::box_blur(&out, agree_radius(out.w))
 }
 
 /// How far apart two readings of the same pixel are, in stops.
@@ -1245,11 +1265,9 @@ fn fit_from(found: &[(f32, f32, f32, f32)], mut keep: Vec<bool>, w: f32, h: f32)
     (None, keep)
 }
 
-/// The most tiles that tell the same story, if enough of them do: each pair of them is a turn, a
-/// scale and a shift, and the pair that most of the others go along with has
-/// the best claim. Without this the tiles are all fitted at once, and one wild
-/// one out on its own pulls the fit so far that it is the good ones that look
-/// out of line.
+/// The largest set of tiles that agree on one map, if it is large enough: each
+/// pair of tiles gives a turn, a scale and a shift, and the pair most of the
+/// others go along with wins.
 fn agreeing(found: &[(f32, f32, f32, f32)]) -> Option<Vec<bool>> {
     let mut best: (usize, f32, Vec<bool>) = (0, f32::MAX, Vec::new());
     for (i, a) in found.iter().enumerate() {

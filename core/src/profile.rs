@@ -200,11 +200,12 @@ pub fn tune(preset: &Preset, p: &CaptureProfile) -> Preset {
 
     // The automatic white balance assumes the scene averages out to grey, which
     // daylight mostly does and a city at night does not.
+    let daylight = |ev: f32| kit::smoothstep(2.0, 7.0, ev);
     if let (Some(ev), false) = (p.scene_ev, p.flash) {
-        out.wb_strength = preset.wb_strength * (0.3 + 0.7 * kit::smoothstep(2.0, 7.0, ev));
+        out.wb_strength = preset.wb_strength * (0.3 + 0.7 * daylight(ev));
         // A night is dark on purpose: what the highlight guard held back for
         // the street lights stays held back, and the night stays a night.
-        out.give_back = preset.give_back * kit::smoothstep(2.0, 7.0, ev);
+        out.give_back = preset.give_back * daylight(ev);
     }
     // A camera that balanced the shot itself looked at the scene with far more
     // than a thumbnail: refining its choice only adds our estimate's error to
@@ -220,19 +221,17 @@ pub fn tune(preset: &Preset, p: &CaptureProfile) -> Preset {
     // Its shadows are opened too, less so at night, as with `give_back`; and the
     // contrast curve that would close them again is eased by as much as half.
     if out.keep_highlights {
-        out.open_shadows = p.scene_ev.map_or(1.0, |ev| kit::smoothstep(2.0, 7.0, ev));
+        out.open_shadows = p.scene_ev.map_or(1.0, daylight);
         out.contrast_amount = preset.contrast_amount * (1.0 - 0.5 * out.open_shadows);
+        // The brightest frame's noise floor, in the merged frame's values, which
+        // are the darkest frame's: that frame was given `bracket_stops` more light.
+        out.bracket_floor = crate::merge::TRUSTED_LOW * (-p.bracket_stops).exp2();
     }
     // And its colour is judged on what its reference frame saw, as it would
     // have been alone: the white balance reads a frame's brightest pixels for
     // its light, and the highlights a merge brings back, a whole blue sky,
     // are coloured things rather than the light.
     out.wb_ceiling = (-p.kept_above_stops).exp2();
-    // The brightest frame's noise floor, in the merged frame's values, which
-    // are the darkest frame's: that frame was given `bracket_stops` more light.
-    if p.bracket_stops > 0.0 {
-        out.bracket_floor = crate::merge::TRUSTED_LOW * (-p.bracket_stops).exp2();
-    }
     out
 }
 

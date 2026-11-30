@@ -219,23 +219,22 @@ fn black_deltas(bytes: &[u8]) -> [Vec<f32>; 2] {
     })
 }
 
-/// Take what the deltas say out of the sensor's values, but for what they come
-/// to on average, which is left to the black level and returned: a level any
-/// photosite can be off by a little, rather than one the whole frame is off by.
+/// Take the deltas out of the sensor's values, all but their average, which is
+/// returned for the caller to add to the black level.
 fn take_black_deltas(data: &mut [f32], row: usize, cpp: usize, (x0, y0): (usize, usize),
                      [across, down]: &[Vec<f32>; 2]) -> f32 {
-    let mean = |v: &[f32]| if v.is_empty() { 0.0 } else { v.iter().sum::<f32>() / v.len() as f32 };
-    let (mean_across, mean_down) = (mean(across), mean(down));
+    if across.is_empty() && down.is_empty() {
+        return 0.0;
+    }
+    let (mean_across, mean_down) = (kit::mean(across), kit::mean(down));
     // What is outside the active area is not developed.
     let off = |v: &[f32], mean: f32, i: usize, from: usize| {
         i.checked_sub(from).and_then(|i| v.get(i)).map_or(0.0, |d| d - mean)
     };
-    if !across.is_empty() || !down.is_empty() {
-        for (y, line) in data.chunks_exact_mut(row).enumerate() {
-            let dy = off(down, mean_down, y, y0);
-            for (x, v) in line.iter_mut().enumerate() {
-                *v -= dy + off(across, mean_across, x / cpp, x0);
-            }
+    for (y, line) in data.chunks_exact_mut(row).enumerate() {
+        let dy = off(down, mean_down, y, y0);
+        for (x, v) in line.iter_mut().enumerate() {
+            *v -= dy + off(across, mean_across, x / cpp, x0);
         }
     }
     mean_across + mean_down

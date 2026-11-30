@@ -603,9 +603,52 @@ fn cam_to_srgb(xyz_to_cam: &Mat3) -> Mat3 {
 pub fn demosaic_any(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usize, h: usize) -> Image {
     if pattern.width == 2 && pattern.height == 2 {
         demosaic(cfa, pattern, x0, y0, w, h)
+    } else if pattern.width == 6 && pattern.height == 6 {
+        xtrans(cfa, pattern, x0, y0, w, h)
     } else {
         demosaic_pattern(cfa, pattern, x0, y0, w, h)
     }
+}
+
+/// What Markesteijn's algorithm leaves undone all round, and a whole number of
+/// X-Trans patterns.
+const XTRANS_EDGE: usize = 18;
+
+/// Demosaic an X-Trans mosaic, with Markesteijn's algorithm, in square roots for
+/// the reasons `demosaic` gives.
+fn xtrans(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usize, h: usize) -> Image {
+    use rawler::imgop::sensor::{xtrans::markesteijn::XTransMarkesteijnDemosaic, Demosaic};
+    use rawler::imgop::{Dim2, Point, Rect};
+    // Past the sensor's edge, the photosite whole patterns back inside.
+    let inside = |i: usize, from: usize, n: usize| {
+        let at = (from + i) as isize - XTRANS_EDGE as isize;
+        let over = (-at).max(at - (n as isize - 1)).max(0);
+        let back = (over + 5) / 6 * 6;
+        if at < 0 { (at + back) as usize } else { (at - back) as usize }
+    };
+    let (pw, ph) = (w + 2 * XTRANS_EDGE, h + 2 * XTRANS_EDGE);
+    let columns: Vec<usize> = (0..pw).map(|x| inside(x, x0, cfa.w)).collect();
+    let mut roots = Vec::with_capacity(pw * ph);
+    for y in 0..ph {
+        let row = &cfa.d[inside(y, y0, cfa.h) * cfa.w..][..cfa.w];
+        roots.extend(columns.iter().map(|x| {
+            let lifted = row[*x] + ROOT_FROM;
+            lifted.abs().sqrt().copysign(lifted)
+        }));
+    }
+    let roots = rawler::pixarray::PixF32::new_with(roots, pw, ph);
+    let whole = Rect::new(Point::new(0, 0), Dim2::new(pw, ph));
+    let colour = XTransMarkesteijnDemosaic::new_pass_1()
+        .demosaic(&roots, &pattern.shift(x0, y0), &Default::default(), whole);
+    drop(roots);
+    let mut out = Image::new(w, h);
+    for (y, row) in out.px_mut().chunks_exact_mut(w).enumerate() {
+        let from = &colour.data[(y + XTRANS_EDGE) * pw + XTRANS_EDGE..][..w];
+        for (px, of) in row.iter_mut().zip(from) {
+            *px = of.map(|r| r * r.abs() - ROOT_FROM);
+        }
+    }
+    out
 }
 
 /// Demosaic any RGB pattern, by colour difference.
@@ -1182,6 +1225,32 @@ mod tests {
             }
         }
         method(&plane, cfa, 0, 0, truth.w, truth.h)
+    }
+
+    /// An X-Trans mosaic keeps its colours wherever the area starts, and has no
+    /// colour along an edge that has none.
+    #[test]
+    fn an_xtrans_mosaic_is_demosaiced() {
+        let cfa = CFA::new("GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG");
+        let (w, h) = (96usize, 90usize);
+        let grey = |x: usize, y: usize| if y * 3 + x > 190 { 0.7 } else { 0.05 };
+        for (x0, y0) in [(0, 0), (1, 0), (3, 4), (5, 5)] {
+            let mut flat = Plane::new(w + x0, h + y0);
+            let mut edge = flat.clone();
+            for y in 0..flat.h {
+                for x in 0..flat.w {
+                    flat.d[y * flat.w + x] = [0.6, 0.4, 0.1][cfa.color_at(y, x)];
+                    edge.d[y * flat.w + x] = grey(x, y);
+                }
+            }
+            for px in demosaic_any(&flat, &cfa, x0, y0, w, h).px() {
+                assert!((0..3).all(|c| (px[c] - [0.6, 0.4, 0.1][c]).abs() < 0.01), "{x0},{y0}: {px:?}");
+            }
+            let out = demosaic_any(&edge, &cfa, x0, y0, w, h);
+            let mean = out.px().iter().map(|p| (p[0] - p[1]).abs() + (p[2] - p[1]).abs()).sum::<f32>()
+                / (w * h) as f32;
+            assert!(mean < 0.02, "{x0},{y0}: colour {mean}");
+        }
     }
 
     /// A photosite alone in the dark is mended; a star, which lights those beside

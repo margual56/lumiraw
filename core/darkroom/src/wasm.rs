@@ -1,7 +1,7 @@
 //! The API as a wasm module, for the web app's worker.
 
 use crate::{Bracket, ColourSpace, Edit, Encoded, Export, Intent, Lenses, MergeOptions, Photo,
-            Size, Stack, StackMode};
+            Size, Stack};
 use std::thread::LocalKey;
 use serde_json::json;
 use std::cell::RefCell;
@@ -605,10 +605,10 @@ pub extern "C" fn ar_merge_finish(align: i32, deghost: f32) -> i32 {
 #[no_mangle]
 pub extern "C" fn ar_stack_begin(mode_ptr: *const u8, mode_len: usize, align: i32) -> i32 {
     let code = text_at(mode_ptr, mode_len);
-    let Some(mode) = StackMode::from_code(&code) else {
+    let Some(stack) = Stack::begin(&code, align != 0) else {
         return set_error(&format!("no such stack: {code}"), "stack");
     };
-    STACK.with(|s| *s.borrow_mut() = Some(Stack::new(mode, align != 0)));
+    STACK.with(|s| *s.borrow_mut() = Some(stack));
     0
 }
 
@@ -617,13 +617,24 @@ pub extern "C" fn ar_stack_reset() {
     STACK.with(|s| *s.borrow_mut() = None);
 }
 
+/// Which mount's lenses a file would need that are not loaded, before it is added to
+/// a panorama.
+#[no_mangle]
+pub extern "C" fn ar_lens_needed(ptr: *const u8, len: usize) {
+    let bytes = unsafe { slice(ptr, len) };
+    let missing = LENSES.with(|l| l.borrow().as_ref().and_then(|l| crate::missing_mount(bytes, l)));
+    set_json(json!({"lens_mount_needed": missing}));
+}
+
 /// Decode a frame and fold it into the stack.
 #[no_mangle]
 pub extern "C" fn ar_stack_add(name_ptr: *const u8, name_len: usize, ptr: *const u8,
                                len: usize) -> i32 {
     let name = text_at(name_ptr, name_len);
     let added = STACK.with(|s| match s.borrow_mut().as_mut() {
-        Some(stack) => Some(stack.add(&name, unsafe { slice(ptr, len) })),
+        Some(stack) => Some(LENSES.with(|l| {
+            stack.add(&name, unsafe { slice(ptr, len) }, l.borrow().as_ref())
+        })),
         None => None,
     });
     match added {

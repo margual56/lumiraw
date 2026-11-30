@@ -113,6 +113,15 @@ pub struct Region {
     pub full_h: usize,
 }
 
+/// A frame with its lens corrected, for stitching.
+pub fn lens_corrected(mut frame: crate::merge::Frame, db: Option<&Database>) -> crate::merge::Frame {
+    let linear = std::mem::replace(&mut frame.linear, Image::new(0, 0));
+    let mut dev = Development::from_frame("", linear, frame.meta, Vec::new(), db);
+    frame.linear = dev.corrected(&Settings::default(), None, false, &mut None).0;
+    frame.meta = dev.meta;
+    frame
+}
+
 impl Development {
     /// The frame as a DNG; see `dng`.
     pub fn dng(&self, modified: Option<&str>) -> Vec<u8> {
@@ -191,6 +200,8 @@ impl Development {
                       exif: Vec<crate::exif::Entry>, db: Option<&Database>) -> Development {
         let (w, h) = (linear.w, linear.h);
         let crop_factor = db.and_then(|db| db.find_camera(&meta.make, &meta.model)).map(|c| c.crop);
+        // Frames stitched together had their lenses corrected one by one.
+        let db = db.filter(|_| !meta.stitched);
         let lens_match = find_lens(db, &meta);
         let lenses = db.and_then(|db| mount_lenses(db, &meta));
         let prof = profile::derive(&meta, w, h, crop_factor);
@@ -220,6 +231,9 @@ impl Development {
     /// opened (the web app loads a mount's lenses once a photograph says which
     /// it needs).
     pub fn use_lenses(&mut self, db: &Database) {
+        if self.meta.stitched {
+            return;
+        }
         let found = find_lens(Some(db), &self.meta);
         let lenses = mount_lenses(db, &self.meta);
         let which = |m: &Option<LensMatch>| m.as_ref().map(|m| (m.source(), m.entry.model.clone()));
@@ -241,6 +255,9 @@ impl Development {
     /// The mount whose lenses `db` would need to find this photograph's lens;
     /// see `Database::missing_mount`.
     pub fn missing_mount(&self, db: &Database) -> Option<String> {
+        if self.meta.stitched {
+            return None;
+        }
         db.missing_mount(&self.meta.make, &self.meta.model)
     }
 
@@ -665,6 +682,9 @@ impl Development {
 /// The lens in the database, by the maker's lens number first and its name
 /// second, or failing both the corrections the camera wrote into the file.
 fn find_lens(db: Option<&Database>, meta: &Meta) -> Option<LensMatch> {
+    if meta.stitched {
+        return None;
+    }
     let (f, a, d) = (meta.focal_mm, meta.aperture, focus_distance(meta));
     let found = db.and_then(|db| {
         meta.lens_identified.as_ref()

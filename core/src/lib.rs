@@ -29,6 +29,7 @@ pub mod mixer;
 pub mod models;
 pub mod opcode;
 pub mod output;
+pub mod pano;
 pub mod profile;
 pub mod stack;
 pub mod raw;

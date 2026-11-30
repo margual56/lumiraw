@@ -589,6 +589,11 @@ function stackBegin({ mode, align }) {
 
 async function stackAdd({ file }) {
   const bytes = new Uint8Array(await file.arrayBuffer());
+  // A panorama's frames have their lens corrected before they are stitched.
+  if (session.gathering?.mode === 'pano') {
+    withBytes(bytes, (p, n) => wasm.ar_lens_needed(p, n));
+    await ensureLenses(readJson());
+  }
   const rc = withBytes(bytes, (p, n) =>
     withString(file.name, (np, nl) => wasm.ar_stack_add(np, nl, p, n)));
   const info = readJson();

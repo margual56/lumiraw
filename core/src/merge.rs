@@ -88,7 +88,7 @@ pub struct Finding {
 }
 
 impl Finding {
-    fn new(code: &'static str, frames: Vec<usize>, value: f32) -> Finding {
+    pub fn new(code: &'static str, frames: Vec<usize>, value: f32) -> Finding {
         Finding { code, frames, value }
     }
 }

@@ -23,6 +23,8 @@ pub struct Kept {
     embedded_lens: Option<crate::lensdb::Embedded>,
     denoised: Option<crate::denoise::Noise>,
     shading_evened: bool,
+    #[serde(default)]
+    stitched: bool,
 }
 
 impl Kept {
@@ -43,6 +45,7 @@ impl Kept {
         meta.embedded_lens = self.embedded_lens;
         meta.denoised = self.denoised;
         meta.shading_evened = self.shading_evened;
+        meta.stitched = self.stitched;
     }
 }
 
@@ -55,6 +58,7 @@ pub fn write(img: &Image, meta: &Meta, exif: &[Entry], modified: Option<&str>) -
         focus_m: meta.focus_m.is_finite().then_some(meta.focus_m),
         lens_identified: meta.lens_identified.clone(), embedded_lens: meta.embedded_lens.clone(),
         denoised: meta.denoised, shading_evened: meta.shading_evened,
+        stitched: meta.stitched,
     };
     let private = [OURS, &serde_json::to_vec(&kept).unwrap_or_default()].concat();
     let (w, h) = (img.w as u32, img.h as u32);

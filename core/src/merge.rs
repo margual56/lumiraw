@@ -306,6 +306,10 @@ const GHOST_FLOOR_EV: f32 = 0.25;
 const AGREE_ACROSS: usize = 1500;
 const AGREE_EV: (f32, f32) = (0.5, 1.0);
 const AGREE_CLIP: f32 = 0.02;
+/// What power of its agreement a reading counts by: a frame given sixteen times
+/// the reference's light counts sixteen times as much, and one that is nearly
+/// always wrong about a place must not outvote the reference there.
+const AGREE_POWER: i32 = 8;
 /// What not agreeing costs a frame as the last resort for a pixel.
 const GHOST_LAST: f32 = 4.0;
 // Less of the frame than this disagreeing is not a moving subject, it is the
@@ -535,20 +539,33 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
     // is to be let through.
     let agreed = (options.deghost != Some(0.0)).then(|| Blurred::of(&frames[reference]));
 
+    // The frames given the least light, which clip last: where one of these is
+    // clipped, the light was at least its ceiling, and a frame that read less
+    // was not looking at the same thing.
+    let dimmest = scale.iter().cloned().fold(0.0f32, f32::max);
+    let mut last_to_clip = Vec::new();
+    // Where some frame was not looking at what the reference was, at half size.
+    let mut aside: Vec<bool> = Vec::new();
+
     for (j, frame) in frames.iter().enumerate() {
         let warp = warps[j];
         let src_px = frame.linear.px();
         let agrees = agreed.as_ref().filter(|_| j != reference)
             .map(|b| b.agreement(&Blurred::of(frame), &warp, scale[j], (w, h)));
+        if let Some(a) = &agrees {
+            aside.resize(a.d.len(), false);
+            for (seen, v) in aside.iter_mut().zip(&a.d) {
+                *seen |= *v < 0.5;
+            }
+        }
         for y in 0..h {
             for x in 0..w {
                 let Some((sx, sy)) = warp.source(x, y, w, h) else { continue };
                 let dst = (y * w + x) * 3;
                 let px = src_px[sy * w + sx];
                 let level = px[0].max(px[1]).max(px[2]);
-                let agree = agrees.as_ref().map_or(1.0, |a| a.at((x / 2).min(a.w - 1),
-                                                                 (y / 2).min(a.h - 1)));
-                let here = signal(level) * snr[j] * agree;
+                let agree = agreed_at(&agrees, x, y);
+                let here = signal(level) * snr[j] * agree.powi(AGREE_POWER);
                 if here > 0.0 {
                     let room = frame.headroom_at(sy * w + sx, px);
                     for c in 0..3 {
@@ -573,14 +590,10 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
                 }
             }
         }
+        if scale[j] >= SAME_EXPOSURE * dimmest {
+            last_to_clip.push((j, agrees));
+        }
     }
-
-    // The frames given the least light, which clip last: where one of these is
-    // clipped, the light was at least its ceiling, and a frame that read less
-    // was not looking at the same thing.
-    let dimmest = scale.iter().cloned().fold(0.0f32, f32::max);
-    let last_to_clip: Vec<usize> =
-        (0..frames.len()).filter(|j| scale[*j] >= SAME_EXPOSURE * dimmest).collect();
 
     let mut out = Image::new(w, h);
     let mut uncovered = 0usize;
@@ -612,9 +625,12 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
         }
     }
     for (i, px) in out.px_mut().iter_mut().enumerate() {
-        let floor = last_to_clip.iter().filter_map(|j| {
+        let floor = last_to_clip.iter().filter_map(|(j, agrees)| {
             let frame = &frames[*j];
             let (sx, sy) = warps[*j].source(i % w, i / w, w, h)?;
+            if agreed_at(agrees, i % w, i / w) < 0.5 {
+                return None;
+            }
             let at = sy * w + sx;
             let seen = frame.linear.px()[at];
             // Its least channel: the only one sure to be no more than the
@@ -631,6 +647,7 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
     // What the sensor's own noise looks like in this frame, which is what the
     // deghosting threshold is denominated in.
     let k = shot_noise_constant(&frames[reference].linear);
+    let set_aside = aside.iter().filter(|a| **a).count() as f32 / aside.len().max(1) as f32;
     let sigmas = match options.deghost {
         // The control, mapped onto the thing it was always trying to say.
         Some(amount) if amount <= 0.0 => None,
@@ -641,7 +658,9 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
         // Or measure it. Count what disagrees by more than noise can account
         // for, and let that decide whether there is anything to remove.
         None => {
-            let moving = probe_movement(&out, frames, &scale, &notes.shifts, reference, k);
+            // What the frames' agreement has set aside already moved too.
+            let moving = probe_movement(&out, frames, &scale, &notes.shifts, reference, k)
+                .max(set_aside);
             // Carried as a percentage, because that is the unit the sentence
             // written about it reads in, the way the other findings carry
             // stops.
@@ -661,7 +680,8 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
     if let Some(sigmas) = sigmas {
         notes.deghost_used = ((GHOST_LOOSE_SIGMAS - sigmas)
             / (GHOST_LOOSE_SIGMAS - GHOST_TIGHT_SIGMAS)).clamp(0.0, 1.0);
-        notes.ghosted = deghost(&mut out, frames, &scale, &notes.shifts, reference, k, sigmas);
+        notes.ghosted = deghost(&mut out, frames, &scale, &notes.shifts, reference, k, sigmas)
+            .max(set_aside);
     }
 
     // Handed on in the darkest frame's light, so that 1 is its ceiling, as in
@@ -712,6 +732,11 @@ fn visit(frames: &[Frame], shifts: &[(i32, i32)], reference: usize, scale: &[f32
             look((y * w + x) * 3, level, [px[0] * s, px[1] * s, px[2] * s]);
         }
     }
+}
+
+/// How far a frame agrees with the reference at a pixel, if it was asked to.
+fn agreed_at(agrees: &Option<kit::Plane>, x: usize, y: usize) -> f32 {
+    agrees.as_ref().map_or(1.0, |a| a.at((x / 2).min(a.w - 1), (y / 2).min(a.h - 1)))
 }
 
 /// The radius for a frame `w` pixels across at half size.

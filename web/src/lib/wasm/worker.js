@@ -236,6 +236,7 @@ async function restorePhoto() {
     await replayStack(session.stacked);
   } else if (session.photo) {
     const bytes = new Uint8Array(session.photo.buffer);
+    session.photo.matched = false;
     withBytes(bytes, (p, n) =>
       withString(session.photo.name, (np, nl) => opener(session.photo.deep)(np, nl, p, n)));
   }
@@ -379,6 +380,11 @@ function captured({ buffer }) {
 }
 
 async function compare({ settings, size, proof = '' }) {
+  // Once a photograph, and not on opening it: the camera's picture is slow to read.
+  if (session.photo && !session.photo.matched) {
+    withBytes(new Uint8Array(session.photo.buffer), (p, n) => wasm.ar_match_camera(p, n));
+    session.photo.matched = true;
+  }
   const rc = settingsPointer(settings, (sp, sl) => withString(proof, (pp, pl) =>
     wasm.ar_compare(sp, sl, size ?? 1300, pp, pl)));
   const info = readJson();

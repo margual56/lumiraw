@@ -428,6 +428,12 @@ pub extern "C" fn ar_exposure(ptr: *const u8, len: usize) -> i32 {
     0
 }
 
+/// Read how bright the camera made the open photograph, from its file.
+#[no_mangle]
+pub extern "C" fn ar_match_camera(ptr: *const u8, len: usize) {
+    with_photo(|photo| photo.match_camera(unsafe { slice(ptr, len) }));
+}
+
 /// Before/after: the developed picture in the primary buffer, the same with
 /// every automatic correction off in the secondary one.
 #[no_mangle]

@@ -195,6 +195,14 @@ impl Photo {
         Ok((bytes, report, toggles))
     }
 
+    /// Show `before` as bright as the picture the camera embedded in the file, if it
+    /// did; some take most of a second to read.
+    pub fn match_camera(&mut self, bytes: &[u8]) {
+        if let Ok(preview) = lumiraw_core::decode::thumbnail(bytes, 200, 120) {
+            self.dev.match_camera(&preview);
+        }
+    }
+
     /// The same photograph with every automatic correction switched off (the
     /// photographer's own choices kept), for a before/after comparison.
     pub fn before(&mut self, edit: &Edit, size: Size) -> Image {

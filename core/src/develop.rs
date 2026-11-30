@@ -51,6 +51,9 @@ pub struct Development {
     /// Whether deep noise reduction was asked for when the file was opened,
     /// and what it measured if it could run.
     deep_denoise: Option<Option<crate::denoise::Noise>>,
+    /// How far the camera brightened its own picture of this, in stops; see
+    /// `match_camera`.
+    camera_ev: Option<f32>,
     /// How near every pixel of a single raw came to clipping on the sensor
     /// (`Decoded::saturation`); empty for a merge or a stack.
     saturation: Vec<u8>,
@@ -201,6 +204,7 @@ impl Development {
             graded_hdr: None,
             masks: None,
             deep_denoise: None,
+            camera_ev: None,
             saturation: Vec::new(),
         }
     }
@@ -758,7 +762,36 @@ fn finish(mut rgb: Image, settings: &Settings, window: Window, range: Range, rep
     rgb
 }
 
+/// The least and the most a camera may have brightened its own picture.
+const CAMERA_EV: (f32, f32) = (-1.0, 5.0);
+
 impl Development {
+    /// Measure how far the camera brightened what its sensor recorded, on the
+    /// picture it embedded in the file: what `baseline` shows the frame at.
+    pub fn match_camera(&mut self, preview: &Image) {
+        let edge = preview.w.max(preview.h);
+        let mut frame = kit::thumbnail(&self.linear, edge);
+        // The preview may be of another shape: a part of the frame, in its middle.
+        let shape = preview.w as f32 / preview.h as f32;
+        let w = ((frame.h as f32 * shape).round() as usize).clamp(1, frame.w);
+        let h = ((frame.w as f32 / shape).round() as usize).clamp(1, frame.h);
+        frame = frame.crop((frame.w - w) / 2, (frame.h - h) / 2, w, h);
+        let lightness = |img: &Image| {
+            img.px().iter().map(|p| kit::luminance_px(p).max(0.0).cbrt()).sum::<f32>()
+                / img.px().len().max(1) as f32
+        };
+        let wanted = lightness(preview);
+        let (mut low, mut high) = CAMERA_EV;
+        for _ in 0..16 {
+            let ev = 0.5 * (low + high);
+            let mut shown = frame.clone();
+            shown.scale(ev.exp2());
+            grade::filmic(&mut shown);
+            if lightness(&shown) < wanted { low = ev } else { high = ev }
+        }
+        self.camera_ev = Some(0.5 * (low + high));
+    }
+
     /// The same frame with every automatic correction switched off.
     pub fn baseline(&mut self, settings: &Settings, long_edge: Option<usize>) -> Image {
         let mut flat = settings.clone();
@@ -780,7 +813,8 @@ impl Development {
         // recorded, and a merge, which is kept in its darkest frame's light, in
         // its reference frame's.
         if !flat.on("exposure") {
-            flat.exposure_bias += crate::analyze::METERED_EV + self.profile.kept_above_stops;
+            flat.exposure_bias += self.camera_ev.unwrap_or(crate::analyze::METERED_EV)
+                + self.profile.kept_above_stops;
         }
         let lut = crate::lut::generation();
         if let Some((s, edge, g, img)) = &self.baseline {
@@ -1117,6 +1151,20 @@ mod tests {
         let light = |img: &Image| kit::luminance(img).d.iter().sum::<f32>();
         let ratio = light(&of_merge) / light(&one);
         assert!((ratio - 1.0).abs() < 0.1, "{ratio}");
+    }
+
+    /// And that of a file with a picture of its camera's is as bright as that is.
+    #[test]
+    fn the_before_is_as_bright_as_the_cameras_picture() {
+        let mut dev = development();
+        for ev in [0.7, 3.1] {
+            let mut shown = dev.linear.clone();
+            shown.scale(f32::exp2(ev));
+            grade::filmic(&mut shown);
+            dev.match_camera(&kit::thumbnail(&shown, 64));
+            let found = dev.camera_ev.unwrap();
+            assert!((found - ev).abs() < 0.1, "{found} for {ev}");
+        }
     }
 
     /// The 100 % view of an HDR picture is a piece of the HDR export.

@@ -45,6 +45,12 @@ pub fn describe() -> Option<(usize, String)> {
 
 /// Apply the table in force, if there is one and any of it is wanted.
 pub fn apply_current(img: &mut Image, strength: f32) -> bool {
+    apply_current_in(img, strength, kit::Range::Sdr)
+}
+
+/// `apply_current`, for a picture in `range`; see `Range::graded` for
+/// what a table does beyond white.
+pub fn apply_current_in(img: &mut Image, strength: f32, range: kit::Range) -> bool {
     let s = strength.clamp(0.0, 1.0);
     if s <= 0.0 {
         return false;
@@ -53,7 +59,7 @@ pub fn apply_current(img: &mut Image, strength: f32) -> bool {
         None => false,
         Some(lut) => {
             // In place.
-            lut.apply_to(img, s);
+            lut.apply_to(img, s, range);
             true
         }
     })
@@ -163,22 +169,24 @@ impl Lut {
     #[must_use = "the graded picture is returned, not written into the one passed in"]
     pub fn apply(&self, img: &Image, strength: f32) -> Image {
         let mut out = img.clone();
-        self.apply_to(&mut out, strength);
+        self.apply_to(&mut out, strength, kit::Range::Sdr);
         out
     }
 
-    fn apply_to(&self, img: &mut Image, strength: f32) {
-        for px in img.px_mut() {
-            let src = *px;
+    fn apply_to(&self, img: &mut Image, strength: f32, range: kit::Range) {
+        let mixed = |src: [f32; 3]| {
             let enc = src.map(kit::srgb_encode_scalar);
             // Into the table's own domain, which is 0..1 unless the file says
             // otherwise.
             let at = [0, 1, 2].map(|c| (enc[c] - self.min[c]) / (self.max[c] - self.min[c]));
             let graded = trilinear(&self.data, self.size, at);
-            for c in 0..3 {
+            [0, 1, 2].map(|c| {
                 let graded = kit::srgb_decode_scalar(graded[c].clamp(0.0, 1.0));
-                px[c] = src[c] * (1.0 - strength) + graded * strength;
-            }
+                src[c] * (1.0 - strength) + graded * strength
+            })
+        };
+        for px in img.px_mut() {
+            *px = range.graded(*px, mixed);
         }
     }
 }

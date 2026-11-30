@@ -85,10 +85,13 @@ export async function upload(file, { deep = false } = {}) {
   return { ...info, id: photoId(), original_name: info.file || file.name };
 }
 
-export async function render(body) {
-  const out = await call('render', body);
+const rendered = (type) => async (body) => {
+  const out = await call(type, body);
   return { ...out, image: toUrl(out.image) };
-}
+};
+export const render = rendered('render');
+/** The preview for an HDR screen. */
+export const renderHdr = rendered('renderHdr');
 
 /** A small picture of a file for the filmstrip, from its embedded preview,
  *  as an object URL the caller owns (and revokes). */

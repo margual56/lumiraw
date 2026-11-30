@@ -313,6 +313,26 @@ pub extern "C" fn ar_render(settings_ptr: *const u8, settings_len: usize, long_e
     }
 }
 
+/// Develop a preview for an HDR screen: a gain map JPEG, in the bytes buffer.
+#[no_mangle]
+pub extern "C" fn ar_render_hdr(settings_ptr: *const u8, settings_len: usize, long_edge: i32)
+                                -> i32 {
+    let edit = edit_at(settings_ptr, settings_len);
+    let out = with_photo(|photo| {
+        let mut cb = |f: f32, code: &str| progress(f, code);
+        photo.preview_hdr(&edit, size_of(long_edge), Some(&mut cb))
+    });
+    match out {
+        Some(Ok(bytes)) => {
+            set_json(json!({"bytes": bytes.len(), "mime": "image/jpeg"}));
+            BYTES.with(|b| *b.borrow_mut() = bytes);
+            0
+        }
+        Some(Err(why)) => set_error(&why, "encode"),
+        None => set_error("no image open", "no_session"),
+    }
+}
+
 /// A piece of the picture at full size for the 100 % view.
 #[no_mangle]
 pub extern "C" fn ar_render_region(settings_ptr: *const u8, settings_len: usize, cx: f32, cy: f32,
@@ -420,7 +440,8 @@ pub extern "C" fn ar_compare(settings_ptr: *const u8, settings_len: usize, long_
 /// Export: the file in the bytes buffer, or, for WebP, the picture in the pixel
 /// buffer and its EXIF block in the bytes buffer for the worker to splice in
 /// after the browser encodes it. `space` is a `ColourSpace` code: `srgb`, or
-/// `cmyk:perceptual` / `cmyk:relative` through the printer's profile.
+/// `cmyk:perceptual` / `cmyk:relative` through the printer's profile; or `hdr`,
+/// for an HDR screen.
 #[no_mangle]
 pub extern "C" fn ar_export(settings_ptr: *const u8, settings_len: usize,
                             fmt_ptr: *const u8, fmt_len: usize, quality: i32,
@@ -443,12 +464,12 @@ pub extern "C" fn ar_export(settings_ptr: *const u8, settings_len: usize,
         Some(Err(e)) => return set_error(&e, "encode"),
         Some(Ok(x)) => x,
     };
-    let (w, h, captured) = (exported.image.w, exported.image.h, exported.captured);
+    let (w, h, captured) = (exported.width, exported.height, exported.captured);
     match exported.encoded {
-        Encoded::Canvas { exif } => {
+        Encoded::Canvas { image, exif } => {
             let n = exif.len();
             BYTES.with(|b| *b.borrow_mut() = exif);
-            store(&exported.image);
+            store(&image);
             set_json(json!({"width": w, "height": h, "canvas": true, "format": "webp",
                             "captured": captured, "exif": n}));
         }

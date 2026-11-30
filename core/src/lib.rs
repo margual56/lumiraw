@@ -17,6 +17,7 @@ pub mod exif;
 pub mod geometry;
 pub mod icc;
 pub mod grade;
+pub mod hdr;
 pub mod lensdb;
 pub mod local;
 pub mod looks;

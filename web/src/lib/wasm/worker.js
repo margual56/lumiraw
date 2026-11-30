@@ -306,6 +306,15 @@ async function render({ settings, size, uncropped, live, proof = '' }) {
   };
 }
 
+/** The picture for an HDR screen: a JPEG with a gain map, which the module
+ *  encodes, since a canvas would lose everything past white. */
+async function renderHdr({ settings, size }) {
+  const rc = settingsPointer(settings, (sp, sl) => wasm.ar_render_hdr(sp, sl, size ?? 1300));
+  const info = readJson();
+  if (rc !== 0) fail(info);
+  return { image: new Blob([encodedBytes()], { type: info.mime }) };
+}
+
 /** A piece of the picture at full size, for the 100 % view. */
 async function region({ settings, centre, width, height, proof = '' }) {
   const rc = settingsPointer(settings, (sp, sl) =>
@@ -458,7 +467,7 @@ function profile() {
   return readJson();
 }
 
-/** `space` is 'srgb', or 'cmyk:' and an intent, as `exportSpace` gives it. */
+/** `space` is 'srgb', 'hdr', or 'cmyk:' and an intent, as `exportSpace` gives it. */
 async function exportImage({ settings, format, quality, max_size, original_name,
                              space = 'srgb' }) {
   // There is no clock in the wasm, so the host passes the time in.
@@ -576,7 +585,7 @@ async function stackFinish() {
   return ensureLenses(info);
 }
 
-const HANDLERS = { open, render, region, releaseRegion, thumbnail, preview, captured,
+const HANDLERS = { open, render, renderHdr, region, releaseRegion, thumbnail, preview, captured,
                    compare, looks, curves, match, skin, mask,
                    lutLoad, lutClear, profile, profileLoad, profileClear,
                    export: exportImage,

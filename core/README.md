@@ -18,6 +18,7 @@ uses.
 - `lensdb.rs` - lensfun corrections
 - `merge.rs` - exposure brackets
 - `output.rs` - PNG, JPEG, TIFF
+- `hdr.rs` - the same for an HDR screen: gain map JPEG, PQ PNG, float TIFF
 - `icc.rs` - colour profiles: CMYK for print and soft proofing, with Coated
   FOGRA39 built in (from colord; "free of known copyright restrictions")
 

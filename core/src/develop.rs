@@ -5,7 +5,7 @@ use crate::decode::{self, Meta};
 use crate::geometry::{self, Rect};
 use crate::grade::{self, Decisions, ProcessArgs, Settings, Window, TOGGLES};
 use crate::lensdb::{self, Database, LensMatch};
-use kit::Image;
+use kit::{Image, Range};
 use crate::profile::{self, CaptureProfile};
 use crate::effects;
 use crate::straighten;
@@ -302,7 +302,7 @@ impl Development {
     /// Develop the picture.
     pub fn render(&mut self, settings: &Settings,
                   long_edge: Option<usize>, crop: bool,
-                  mut progress: Option<&mut dyn FnMut(f32, &str)>)
+                  progress: Option<&mut dyn FnMut(f32, &str)>)
                   -> (Image, Report) {
         // A full-size render has no room for a second full-size frame kept
         // for looking around at 100 %.
@@ -313,7 +313,7 @@ impl Development {
             let mut report = g.report.clone();
             let image = g.image.clone();
             let window = Window::whole(&image);
-            return (finish(image, settings, window, &mut report), report);
+            return (finish(image, settings, window, Range::Sdr, &mut report), report);
         }
         // A full-size render applies what the preview decided.
         let decided = long_edge.is_none().then(|| self.decide(settings));
@@ -322,30 +322,9 @@ impl Development {
                           masks.get(crate::masks::Kind::Subject).is_some());
         let upstream = before_finish(settings);
         let mut report = Report::new();
-        let (src, lens_info, eff_crop, marks) = self.corrected(settings, long_edge, crop, &mut progress);
-        self.report_lens(settings, &lens_info, &mut report);
-
-        // Of the whole frame, not of what the framing kept of it.
-        let native = self.linear.w.max(self.linear.h);
-        let scale = self.working_edge(settings, long_edge, crop)
-            .map_or(1.0, |e| (e as f32 / native as f32).min(1.0));
-
-        // The estimators measure only the picture, see `corrected` and
-        // geometry::stats_view.
-        let stats_rect = eff_crop;
-
-        let mut graded_progress = after_lens(progress);
         let measured_width = self.focus_width();
-        let args = ProcessArgs {
-            stats_rect,
-            render_scale: scale,
-            focus_sigma: self.focus_sigma_at((native as f32 * scale).round() as usize),
-            decided,
-            progress: graded_progress.as_mut().map(|f| &mut **f as &mut dyn FnMut(f32, &str)),
-            vouched: marks,
-            ..self.process_args(settings, &masks, Window::whole(&src))
-        };
-        let (rgb, decided) = grade::process(src, settings, args, &mut report);
+        let (rgb, decided, stats_rect) = self.grade_frame(settings, long_edge, crop, Range::Sdr,
+                                                          decided, &masks, progress, &mut report);
 
         report.add("focus", match measured_width {
             None => json!({"measured": false, "verdict": "unknown"}),
@@ -364,12 +343,83 @@ impl Development {
             }
         }
         // Only previews are kept: a full-size frame is too big to hold twice.
-        self.graded = long_edge.map(|_| Graded {
-            settings: upstream, long_edge, crop, masks: mask_kinds,
-            image: rgb.clone(), report: report.clone(), decided,
-        });
+        // The one a full-size frame was decided on stays.
+        if long_edge.is_some() {
+            self.graded = Some(Graded {
+                settings: upstream, long_edge, crop, masks: mask_kinds,
+                image: rgb.clone(), report: report.clone(), decided,
+            });
+        }
         let window = Window::whole(&rgb);
-        (finish(rgb, settings, window, &mut report), report)
+        (finish(rgb, settings, window, Range::Sdr, &mut report), report)
+    }
+
+    /// Whether the picture can be developed for an HDR screen. A merged
+    /// bracket is not yet: its development is held under white on purpose
+    /// (`grade::Vouched`).
+    pub fn can_hdr(&self) -> bool {
+        self.profile.bracket_stops <= 0.0
+    }
+
+    /// Develop the picture for an HDR screen (`kit::Range::Hdr`): what `render`
+    /// develops, up to about white, and past it the light `render` has to
+    /// squeeze under it. Refused when it cannot be (`can_hdr`).
+    pub fn render_hdr(&mut self, settings: &Settings, long_edge: Option<usize>, crop: bool,
+                      progress: Option<&mut dyn FnMut(f32, &str)>) -> Result<Image, String> {
+        self.check_hdr()?;
+        if long_edge.is_none() {
+            self.release_region();
+        }
+        // What the ordinary picture of this size was given.
+        let decided = match long_edge {
+            None => self.decide(settings),
+            Some(_) => self.decide_at(settings, long_edge, crop),
+        };
+        let masks = self.masks_for(settings);
+        let mut report = Report::new();
+        let (rgb, ..) = self.grade_frame(settings, long_edge, crop, Range::Hdr, Some(decided),
+                                         &masks, progress, &mut report);
+        let window = Window::whole(&rgb);
+        Ok(finish(rgb, settings, window, Range::Hdr, &mut report))
+    }
+
+    /// `can_hdr`, as an error.
+    pub fn check_hdr(&self) -> Result<(), String> {
+        if self.can_hdr() { Ok(()) } else {
+            Err("this picture cannot be developed for HDR".into())
+        }
+    }
+
+    /// Everything before `finish`: the frame corrected, framed and graded, with
+    /// what was decided and the part of it that was measured.
+    #[allow(clippy::too_many_arguments)]
+    fn grade_frame(&mut self, settings: &Settings, long_edge: Option<usize>, crop: bool,
+                   range: Range, decided: Option<Decisions>, masks: &crate::masks::Masks,
+                   mut progress: Option<&mut dyn FnMut(f32, &str)>, report: &mut Report)
+                   -> (Image, Decisions, Option<Rect>) {
+        // `stats_rect`: the estimators measure only the picture, see
+        // `corrected` and geometry::stats_view.
+        let (src, lens_info, stats_rect, marks) =
+            self.corrected(settings, long_edge, crop, &mut progress);
+        self.report_lens(settings, &lens_info, report);
+
+        // Of the whole frame, not of what the framing kept of it.
+        let native = self.linear.w.max(self.linear.h);
+        let scale = self.working_edge(settings, long_edge, crop)
+            .map_or(1.0, |e| (e as f32 / native as f32).min(1.0));
+        let mut graded_progress = after_lens(progress);
+        let args = ProcessArgs {
+            stats_rect,
+            render_scale: scale,
+            focus_sigma: self.focus_sigma_at((native as f32 * scale).round() as usize),
+            decided,
+            range,
+            progress: graded_progress.as_mut().map(|f| &mut **f as &mut dyn FnMut(f32, &str)),
+            vouched: marks,
+            ..self.process_args(settings, masks, Window::whole(&src))
+        };
+        let (rgb, decided) = grade::process(src, settings, args, report);
+        (rgb, decided, stats_rect)
     }
 
     pub fn release_region(&mut self) {
@@ -393,8 +443,14 @@ impl Development {
     /// What the automatic corrections decide for these settings, measured on
     /// the main preview, so that every size of render agrees with it.
     fn decide(&mut self, settings: &Settings) -> Decisions {
-        if self.kept(settings, Some(DECIDE_EDGE), true).is_none() {
-            self.render(settings, Some(DECIDE_EDGE), true, None);
+        self.decide_at(settings, Some(DECIDE_EDGE), true)
+    }
+
+    /// The same, measured on the preview of this size.
+    fn decide_at(&mut self, settings: &Settings, long_edge: Option<usize>, crop: bool)
+                 -> Decisions {
+        if self.kept(settings, long_edge, crop).is_none() {
+            self.render(settings, long_edge, crop, None);
         }
         self.graded.as_ref().map(|g| g.decided.clone()).unwrap_or_default()
     }
@@ -416,6 +472,7 @@ impl Development {
             decided: None,
             masks,
             vouched: None,
+            range: Range::Sdr,
             progress: None,
         }
     }
@@ -490,7 +547,7 @@ impl Development {
             ..self.process_args(settings, &masks, window)
         };
         let (rgb, _) = grade::process(piece, &healed, args, &mut report);
-        let rgb = finish(rgb, settings, window, &mut report);
+        let rgb = finish(rgb, settings, window, Range::Sdr, &mut report);
         Region { image: rgb.crop(x - x0, y - y0, w, h), x, y, full_w: fw, full_h: fh }
     }
 }
@@ -560,9 +617,10 @@ fn corrected_key(s: &Settings, long_edge: Option<usize>, crop: bool) -> String {
 }
 
 /// Taste, after the pipeline's own work.
-fn finish(mut rgb: Image, settings: &Settings, window: Window, report: &mut Report) -> Image {
+fn finish(mut rgb: Image, settings: &Settings, window: Window, range: Range, report: &mut Report)
+          -> Image {
     if !settings.mixer.is_identity() {
-        rgb = crate::mixer::apply(&rgb, &settings.mixer);
+        rgb = crate::mixer::apply_in(&rgb, &settings.mixer, range);
     }
     report.add("mixer", json!({"applied": !settings.mixer.is_identity()}));
 
@@ -572,7 +630,8 @@ fn finish(mut rgb: Image, settings: &Settings, window: Window, report: &mut Repo
     let wheels = &settings.wheels;
     if !wheels.is_identity() {
         let (skin, protect) = (settings.skin, settings.skin_protect);
-        rgb = crate::wheels::apply(&rgb, wheels, |hue, chroma| protect * skin.likeness(hue, chroma));
+        rgb = crate::wheels::apply_in(&rgb, wheels, range,
+                                      |hue, chroma| protect * skin.likeness(hue, chroma));
     }
     report.add("wheels", json!({"applied": !wheels.is_identity()}));
 
@@ -580,19 +639,19 @@ fn finish(mut rgb: Image, settings: &Settings, window: Window, report: &mut Repo
     report.add("curves", if settings.curves.is_identity() {
         json!({"applied": false})
     } else {
-        settings.curves.apply_to(&mut rgb);
+        settings.curves.apply_to(&mut rgb, range);
         json!({"applied": true, "points": {"rgb": counts[0], "r": counts[1],
                                            "g": counts[2], "b": counts[3]}})
     });
 
     // The 3D table ends the colour stack, after the curves, where the format
     // expects to sit.
-    let lut_applied = crate::lut::apply_current(&mut rgb, settings.lut);
+    let lut_applied = crate::lut::apply_current_in(&mut rgb, settings.lut, range);
     report.add("lut", json!({"applied": lut_applied,
                              "strength": kit::round_to(settings.lut, 3)}));
 
     effects::vignette_in(&mut rgb, settings.vignette, window);
-    effects::grain_in(&mut rgb, settings.grain, window);
+    effects::grain_in(&mut rgb, settings.grain, window, range);
     report.add("effects", json!({
         "monochrome": kit::round_to(settings.monochrome, 3),
         "vignette": kit::round_to(settings.vignette, 3),

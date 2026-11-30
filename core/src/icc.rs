@@ -160,6 +160,29 @@ pub fn srgb_bytes() -> &'static [u8] {
     SRGB.get_or_init(|| ColorProfile::new_srgb().encode().unwrap_or_default())
 }
 
+/// Display P3, encoded.
+pub fn display_p3_bytes() -> &'static [u8] {
+    static P3: OnceLock<Vec<u8>> = OnceLock::new();
+    P3.get_or_init(|| ColorProfile::new_display_p3().encode().unwrap_or_default())
+}
+
+/// Display P3 with linear light in place of its curve, encoded.
+pub fn linear_p3_bytes() -> &'static [u8] {
+    static P3: OnceLock<Vec<u8>> = OnceLock::new();
+    P3.get_or_init(|| {
+        use moxcms::{LocalizableString, ProfileText, ToneReprCurve};
+        let mut p = ColorProfile::new_display_p3();
+        // A curve of no points is a straight line.
+        let line = ToneReprCurve::Lut(Vec::new());
+        (p.red_trc, p.green_trc, p.blue_trc) =
+            (Some(line.clone()), Some(line.clone()), Some(line));
+        p.cicp = None;
+        p.description = Some(ProfileText::Localizable(vec![LocalizableString::new(
+            "en".into(), "US".into(), "Display P3 (linear)".into())]));
+        p.encode().unwrap_or_default()
+    })
+}
+
 /// Points on a side of the proof's table: what proofing tools use, and close
 /// to exact for the smooth round trip it holds.
 const GRID: usize = 33;

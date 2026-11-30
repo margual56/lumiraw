@@ -1,6 +1,5 @@
 //! Eight hue bands, each with a hue, a saturation and a lightness.
 
-use kit::to_gamut;
 use kit::Plane;
 
 /// The eight bands, by the name each is known by.
@@ -76,10 +75,16 @@ fn centres() -> [(f32, usize); 8] {
 
 /// Apply the mixer to a display-linear image.
 pub fn apply(img: &kit::Image, m: &Mixer) -> kit::Image {
+    apply_in(img, m, kit::Range::Sdr)
+}
+
+/// `apply`, for a picture in `range`.
+pub fn apply_in(img: &kit::Image, m: &Mixer, range: kit::Range) -> kit::Image {
     if m.is_identity() {
         return img.clone();
     }
     let ring = centres();
+    let top_lightness = range.top_lightness();
     let tau = std::f32::consts::TAU;
     let mut l = Plane::new(img.w, img.h);
     let mut pa = Plane::new(img.w, img.h);
@@ -118,11 +123,11 @@ pub fn apply(img: &kit::Image, m: &Mixer) -> kit::Image {
 
         let (sin, cos) = (hue + turn).sin_cos();
         let radius = chroma * sat.max(0.0);
-        l.d[i] = (ll * lum).clamp(0.0, 1.0);
+        l.d[i] = (ll * lum).clamp(0.0, top_lightness);
         pa.d[i] = cos * radius;
         pb.d[i] = sin * radius;
     }
-    to_gamut(&l, &pa, &pb)
+    kit::to_gamut_in(range, &l, &pa, &pb)
 }
 
 #[cfg(test)]

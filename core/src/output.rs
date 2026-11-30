@@ -61,14 +61,16 @@ pub struct Format {
     pub mime: &'static str,
     /// Whether the format can hold CMYK. PNG and WebP are RGB only.
     pub cmyk: bool,
+    /// Whether the format can hold an HDR picture; see `hdr`.
+    pub hdr: bool,
 }
 
 pub const FORMATS: [Format; 5] = [
-    Format { id: "png8", ext: "png", label: "PNG (8-bit)", mime: "image/png", cmyk: false },
-    Format { id: "png16", ext: "png", label: "PNG (16-bit)", mime: "image/png", cmyk: false },
-    Format { id: "jpeg", ext: "jpg", label: "JPEG", mime: "image/jpeg", cmyk: true },
-    Format { id: "webp", ext: "webp", label: "WebP", mime: "image/webp", cmyk: false },
-    Format { id: "tiff", ext: "tif", label: "TIFF (8-bit)", mime: "image/tiff", cmyk: true },
+    Format { id: "png8", ext: "png", label: "PNG (8-bit)", mime: "image/png", cmyk: false, hdr: false },
+    Format { id: "png16", ext: "png", label: "PNG (16-bit)", mime: "image/png", cmyk: false, hdr: true },
+    Format { id: "jpeg", ext: "jpg", label: "JPEG", mime: "image/jpeg", cmyk: true, hdr: true },
+    Format { id: "webp", ext: "webp", label: "WebP", mime: "image/webp", cmyk: false, hdr: false },
+    Format { id: "tiff", ext: "tif", label: "TIFF (8-bit)", mime: "image/tiff", cmyk: true, hdr: true },
 ];
 
 pub fn format_spec(id: &str) -> &'static Format {
@@ -95,12 +97,12 @@ pub fn save(img: &Image, fmt: &str, quality: u8, meta: &[Entry], modified: Optio
 pub fn save_in(img: &Image, fmt: &str, quality: u8, meta: &[Entry], modified: Option<&str>,
                space: Space) -> Result<Vec<u8>, String> {
     check_space(fmt, space)?;
-    let block = exif::build(meta, img.w as u32, img.h as u32, crate::SOFTWARE, modified);
+    let block = exif_block(img.w, img.h, meta, modified);
     match fmt {
-        "png16" => png_bytes(img, 16, &block, meta, modified),
+        "png16" => png_bytes(img, Depth::Sixteen, &block, meta, modified),
         "jpeg" => jpeg_bytes(img, quality, &block, space),
         "tiff" => tiff_bytes(img, meta, modified, space),
-        _ => png_bytes(img, 8, &block, meta, modified),
+        _ => png_bytes(img, Depth::Eight, &block, meta, modified),
     }
 }
 
@@ -126,8 +128,8 @@ fn samples<'a>(img: &Image, space: Space<'a>) -> Result<(Vec<u8>, &'a [u8]), Str
 }
 
 /// The EXIF block on its own, for the formats encoded outside Rust.
-pub fn exif_block(img: &Image, meta: &[Entry], modified: Option<&str>) -> Vec<u8> {
-    exif::build(meta, img.w as u32, img.h as u32, crate::SOFTWARE, modified)
+pub fn exif_block(w: usize, h: usize, meta: &[Entry], modified: Option<&str>) -> Vec<u8> {
+    exif::build(meta, w as u32, h as u32, crate::SOFTWARE, modified)
 }
 
 /// `YYYY:MM:DD HH:MM:SS` into its parts, for the formats that want numbers
@@ -142,15 +144,46 @@ fn parts_of(stamp: &str) -> Option<(u16, u8, u8, u8, u8, u8)> {
           n(11, 13)? as u8, n(14, 16)? as u8, n(17, 19)? as u8))
 }
 
-fn png_bytes(img: &Image, bits: u8, block: &[u8], meta: &[Entry], modified: Option<&str>)
+/// How a PNG's samples are stored: sRGB, or for HDR 16-bit PQ in BT.2020.
+#[derive(Clone, Copy, PartialEq)]
+enum Depth {
+    Eight,
+    Sixteen,
+    Pq,
+}
+
+/// An HDR picture as a PNG: 16-bit PQ in BT.2020, which the cICP chunk says.
+pub fn pq_png(img: &Image, meta: &[Entry], modified: Option<&str>) -> Result<Vec<u8>, String> {
+    let block = exif_block(img.w, img.h, meta, modified);
+    png_bytes(img, Depth::Pq, &block, meta, modified)
+}
+
+/// An HDR picture as a TIFF: linear Display P3 in 32-bit floats, 1 being the
+/// white of an ordinary screen.
+pub fn float_tiff(mut img: Image, meta: &[Entry], modified: Option<&str>)
+                  -> Result<Vec<u8>, String> {
+    kit::SRGB_TO_P3.apply_to(&mut img.d);
+    let mut buf = std::io::Cursor::new(Vec::with_capacity(img.d.len() * 4 + (1 << 16)));
+    {
+        let mut enc = tiff::encoder::TiffEncoder::new(&mut buf).map_err(|e| e.to_string())?;
+        tiff_image::<_, tiff::encoder::colortype::RGB32Float>(
+            &mut enc, img.w as u32, img.h as u32, &img.d, meta, modified, icc::linear_p3_bytes())?;
+    }
+    Ok(buf.into_inner())
+}
+
+fn png_bytes(img: &Image, depth: Depth, block: &[u8], meta: &[Entry], modified: Option<&str>)
     -> Result<Vec<u8>, String> {
     let mut buf: Vec<u8> = Vec::new();
     {
         let mut enc = png::Encoder::new(&mut buf, img.w as u32, img.h as u32);
         enc.set_color(png::ColorType::Rgb);
-        enc.set_depth(if bits == 16 { png::BitDepth::Sixteen } else { png::BitDepth::Eight });
+        enc.set_depth(if depth == Depth::Eight { png::BitDepth::Eight }
+                      else { png::BitDepth::Sixteen });
         enc.set_compression(png::Compression::Fast);
-        enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        if depth != Depth::Pq {
+            enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        }
         // PNG's own text chunks as well as the EXIF block: plenty of viewers
         // show these and never look at EXIF in a PNG.
         let _ = enc.add_text_chunk("Software".into(), crate::SOFTWARE.into());
@@ -168,6 +201,11 @@ fn png_bytes(img: &Image, bits: u8, block: &[u8], meta: &[Entry], modified: Opti
             }
         }
         let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+        // BT.2020 primaries, the PQ curve, RGB, full range.
+        if depth == Depth::Pq {
+            writer.write_chunk(png::chunk::ChunkType(*b"cICP"), &[9, 16, 0, 1])
+                .map_err(|e| e.to_string())?;
+        }
         // eXIf has to precede the image data, which is where this lands.
         writer.write_chunk(png::chunk::ChunkType(*b"eXIf"), block).map_err(|e| e.to_string())?;
         // tIME is PNG's own last-modified field, and this file was made now.
@@ -176,41 +214,58 @@ fn png_bytes(img: &Image, bits: u8, block: &[u8], meta: &[Entry], modified: Opti
             writer.write_chunk(png::chunk::ChunkType(*b"tIME"), &when)
                 .map_err(|e| e.to_string())?;
         }
-        if bits == 16 {
-            let data = encode16(img);
-            let mut bytes = Vec::with_capacity(data.len() * 2);
-            for v in data {
-                bytes.extend_from_slice(&v.to_be_bytes());
-            }
-            writer.write_image_data(&bytes).map_err(|e| e.to_string())?;
-        } else {
-            writer.write_image_data(&encode8(img, true)).map_err(|e| e.to_string())?;
-        }
+        let bytes = match depth {
+            Depth::Eight => encode8(img, true),
+            Depth::Sixteen => encode16(img).into_iter().flat_map(u16::to_be_bytes).collect(),
+            Depth::Pq => img.px().iter()
+                .flat_map(|px| kit::SRGB_TO_BT2020.apply(*px))
+                .flat_map(|v| ((kit::pq_encode_scalar(v) * 65535.0).round() as u16).to_be_bytes())
+                .collect(),
+        };
+        writer.write_image_data(&bytes).map_err(|e| e.to_string())?;
     }
     Ok(buf)
 }
 
 fn jpeg_bytes(img: &Image, quality: u8, block: &[u8], space: Space)
     -> Result<Vec<u8>, String> {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut enc = jpeg_encoder::Encoder::new(&mut buf, quality);
-    // 4:4:4: no chroma subsampling.
-    enc.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
-    enc.set_progressive(true);
-    // APP1, introduced by the "Exif\0\0" identifier the spec requires.
-    let mut app1 = Vec::with_capacity(block.len() + 6);
-    app1.extend_from_slice(b"Exif\0\0");
-    app1.extend_from_slice(block);
-    enc.add_app_segment(1, &app1).map_err(|e| e.to_string())?;
     let (data, profile) = samples(img, space)?;
-    enc.add_icc_profile(profile).map_err(|e| e.to_string())?;
     // The encoder writes CMYK the way Photoshop does (Adobe APP14, inverted),
     // which is what every reader expects of a CMYK JPEG.
     let colour = match space {
         Space::Srgb => jpeg_encoder::ColorType::Rgb,
         Space::Cmyk(..) => jpeg_encoder::ColorType::Cmyk,
     };
-    enc.encode(&data, img.w as u16, img.h as u16, colour).map_err(|e| e.to_string())?;
+    write_jpeg(&data, (img.w, img.h), colour, quality, true, &[exif_segment(block)], Some(profile))
+}
+
+/// An application segment: its number and its payload.
+pub(crate) type Segment = (u8, Vec<u8>);
+
+/// APP1, introduced by the "Exif\0\0" identifier the spec requires.
+pub(crate) fn exif_segment(block: &[u8]) -> Segment {
+    (1, [b"Exif\0\0", block].concat())
+}
+
+/// Samples into a JPEG, with these application segments and then the profile.
+pub(crate) fn write_jpeg(data: &[u8], (w, h): (usize, usize), colour: jpeg_encoder::ColorType,
+                         quality: u8, progressive: bool, segments: &[Segment],
+                         profile: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let (Ok(w), Ok(h)) = (u16::try_from(w), u16::try_from(h)) else {
+        return Err("the picture is too large for a JPEG".into());
+    };
+    let mut buf: Vec<u8> = Vec::new();
+    let mut enc = jpeg_encoder::Encoder::new(&mut buf, quality);
+    // 4:4:4: no chroma subsampling.
+    enc.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
+    enc.set_progressive(progressive);
+    for (nr, payload) in segments {
+        enc.add_app_segment(*nr, payload).map_err(|e| e.to_string())?;
+    }
+    if let Some(profile) = profile {
+        enc.add_icc_profile(profile).map_err(|e| e.to_string())?;
+    }
+    enc.encode(data, w, h, colour).map_err(|e| e.to_string())?;
     Ok(buf)
 }
 
@@ -235,9 +290,9 @@ fn tiff_bytes(img: &Image, meta: &[Entry], modified: Option<&str>, space: Space)
 }
 
 fn tiff_image<W: std::io::Write + std::io::Seek, C>(
-    enc: &mut tiff::encoder::TiffEncoder<W>, w: u32, h: u32, data: &[u8], meta: &[Entry],
+    enc: &mut tiff::encoder::TiffEncoder<W>, w: u32, h: u32, data: &[C::Inner], meta: &[Entry],
     modified: Option<&str>, profile: &[u8]) -> Result<(), String>
-where C: tiff::encoder::colortype::ColorType<Inner = u8>, [u8]: tiff::encoder::TiffValue {
+where C: tiff::encoder::colortype::ColorType, [C::Inner]: tiff::encoder::TiffValue {
     let mut image = enc.new_image::<C>(w, h).map_err(|e| e.to_string())?;
     if C::TIFF_VALUE == tiff::tags::PhotometricInterpretation::CMYK {
         // InkSet: CMYK, in that order.

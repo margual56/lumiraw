@@ -4,7 +4,7 @@
    * CMYK goes through, and a proof of the picture through that profile.
    * The profile, like a .cube, is read in this tab and goes nowhere else.
    */
-  import { app, canCmyk, exportSpace } from '$lib/state.svelte.js';
+  import { app, canCmyk, canHdr, exportsCmyk, exportsHdr } from '$lib/state.svelte.js';
   import { t, n } from '$lib/i18n.svelte.js';
   import { errorText } from '$lib/format.js';
   import { profileLoad, profileClear } from '$lib/api.js';
@@ -14,7 +14,7 @@
   let reading = $state(false);
 
   const profile = $derived(app.colour.profile);
-  const cmyk = $derived(exportSpace() !== 'srgb');
+  const cmyk = $derived(exportsCmyk());
 
   async function load(event) {
     const file = event.currentTarget.files?.[0];
@@ -41,9 +41,10 @@
 
 <div class="field">
   <label for="space">{t('colour.space')}</label>
-  <select id="space" value={cmyk ? 'cmyk' : 'srgb'}
+  <select id="space" value={cmyk ? 'cmyk' : exportsHdr() ? 'hdr' : 'srgb'}
           onchange={(e) => (app.colour.space = e.currentTarget.value)}>
     <option value="srgb">{t('colour.srgb')}</option>
+    {#if canHdr()}<option value="hdr">{t('colour.hdr')}</option>{/if}
     <option value="cmyk" disabled={!canCmyk()}>{t('colour.cmyk')}</option>
   </select>
 </div>

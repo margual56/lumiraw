@@ -31,10 +31,10 @@ const LOWEST_WHITE: f32 = 0.95;
 /// off L is several stops in the shadows; taken off luminance it removes a
 /// pedestal and leaves the shadows' gradation alone.
 #[inline]
-pub fn levels(l: f32, black: f32, white: f32) -> f32 {
+pub fn levels(l: f32, black: f32, white: f32, top: f32) -> f32 {
     let (yb, yw) = (black.powi(3), white.powi(3));
     let y = l.max(0.0).powi(3);
-    ((y - yb) / (yw - yb).max(1e-6)).clamp(0.0, 1.0).cbrt()
+    ((y - yb) / (yw - yb).max(1e-6)).clamp(0.0, top.powi(3)).cbrt()
 }
 
 const THIRD_STOP: f32 = 1.259_921_f32;
@@ -890,7 +890,7 @@ mod tests {
                  else { 0.11 + (i % 5) as f32 * 0.002 };
         }
         let (black, white, info) = auto_levels(&dark, &dark, 0.6, 0.15);
-        let survives = |l: f32| levels(l, black, white) > BLACK_LIGHTNESS;
+        let survives = |l: f32| levels(l, black, white, 1.0) > BLACK_LIGHTNESS;
         let lost = dark.d.iter().filter(|l| !survives(**l)).count() as f32 / dark.d.len() as f32;
         assert!(lost <= CRUSH_BUDGET + 0.02,
                 "the black point pinned {:.1}% of the frame: {info}", lost * 100.0);
@@ -901,11 +901,11 @@ mod tests {
     #[test]
     fn the_black_point_is_taken_off_light_not_lightness() {
         let (black, white) = (0.11, 0.99);
-        let ev = |l: f32| (levels(l, black, white) / l).powi(3).log2();
+        let ev = |l: f32| (levels(l, black, white, 1.0) / l).powi(3).log2();
         assert!(ev(0.2) > -0.3, "a shadow at L 0.2 lost {} EV", ev(0.2));
         assert!(ev(0.5).abs() < 0.05, "the midtones moved {} EV", ev(0.5));
-        assert_eq!(levels(0.0, black, white), 0.0);
-        assert!((levels(white, black, white) - 1.0).abs() < 1e-5);
+        assert_eq!(levels(0.0, black, white, 1.0), 0.0);
+        assert!((levels(white, black, white, 1.0) - 1.0).abs() < 1e-5);
     }
 
     /// A dim frame with no true white keeps its highlights where they were,

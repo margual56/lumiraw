@@ -115,7 +115,7 @@ export const app = $state({
   looks: [],                 // the named grades, read out of the wasm once
   curve: null,               // { rgb, r, g, b } baked tables, for the plot
   lut: null,                 // the loaded .cube, if any: { size, title, id, bytes, name }
-  // Colour out. `space` is what the download is written in; the printer's
+  // Colour out. `space` is what the download is written in (srgb, hdr or cmyk); the printer's
   // profile (`profile`, as the module describes it, Coated FOGRA39 until one
   // is loaded) is what CMYK is written through and what `proof` previews.
   colour: { space: 'srgb', intent: 'perceptual', proof: false, profile: null },
@@ -203,9 +203,21 @@ export const viewKeyOf = (settings) => keyOf(settings) + proofTag;
 // it was made; an RGB printer's profile only means it cannot be CMYK now.
 const cmykOk = $derived(!app.colour.profile || app.colour.profile.kind === 'cmyk');
 export const canCmyk = () => cmykOk;
-const space = $derived(cmykOk && app.colour.space === 'cmyk'
-  ? `cmyk:${app.colour.intent}` : 'srgb');
+// A merged bracket cannot be developed for HDR yet, and the module says so.
+const hdrOk = $derived(!!app.info?.can_hdr);
+export const canHdr = () => hdrOk;
+const space = $derived.by(() => {
+  if (cmykOk && app.colour.space === 'cmyk') return `cmyk:${app.colour.intent}`;
+  return hdrOk && app.colour.space === 'hdr' ? 'hdr' : 'srgb';
+});
 export const exportSpace = () => space;
+export const exportsHdr = () => space === 'hdr';
+// The download step previews in HDR what it will write in HDR, but for a proof:
+// print has no HDR. A key of its own, since no other step shows it.
+const hdrPreview = $derived(space === 'hdr' && !proof);
+export const previewsHdr = () => hdrPreview;
+export const outputKey = () => (hdrPreview ? `${view}|hdr` : view);
+export const exportsCmyk = () => space.startsWith('cmyk');
 
 /** Whether a settings key is for settings nobody has touched. */
 export const isBlank = (k) => k === keyOf(defaultSettings());

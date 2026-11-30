@@ -236,20 +236,20 @@ impl Stack {
         sample(&self.baked[c * TABLE..(c + 1) * TABLE], kit::srgb_encode_scalar(v))
     }
 
-    pub fn apply_to(&self, img: &mut Image) {
+    /// The curves are drawn from black to white; see `Range::graded` for what
+    /// they do beyond.
+    pub fn apply_to(&self, img: &mut Image, range: kit::Range) {
         if self.identity {
             return;
         }
         for px in img.px_mut() {
-            for (c, v) in px.iter_mut().enumerate() {
-                *v = self.map(c, *v);
-            }
+            *px = range.graded(*px, |v| [0, 1, 2].map(|c| self.map(c, v[c])));
         }
     }
 
     pub fn apply(&self, img: &Image) -> Image {
         let mut out = img.clone();
-        self.apply_to(&mut out);
+        self.apply_to(&mut out, kit::Range::Sdr);
         out
     }
 

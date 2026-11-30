@@ -696,72 +696,126 @@ pub fn demosaic_pattern(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usi
     out
 }
 
-/// Gradient-corrected bilinear interpolation (Malvar, He & Cutler 2004).
-pub fn demosaic(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usize,
-                h: usize) -> Image {
-    // The colour at each phase of the 2x2 quad, and whether a green site has
-    // red beside it (which decides its two asymmetric kernels).
-    let phase: [[(usize, bool); 2]; 2] = std::array::from_fn(|py| std::array::from_fn(|px| {
-        let (y, x) = (y0 + py, x0 + px);
-        (pattern.color_at(y, x), pattern.color_at(y, x + 1) == 0)
-    }));
-    let clamped = |x: i64, y: i64| -> f32 {
-        let xx = (x0 as i64 + x).clamp(0, cfa.w as i64 - 1) as usize;
-        let yy = (y0 as i64 + y).clamp(0, cfa.h as i64 - 1) as usize;
-        cfa.d[yy * cfa.w + xx]
-    };
-    // Where every read two sites out stays on the sensor.
-    let inside_x = 2usize.saturating_sub(x0)..(cfa.w.saturating_sub(x0 + 2)).min(w);
-    let inside_y = 2usize.saturating_sub(y0)..(cfa.h.saturating_sub(y0 + 2)).min(h);
+/// Added to the sensor's values before their square root, which a Bayer mosaic is
+/// demosaiced in: noise around black stays clear of where it is steep.
+const ROOT_FROM: f32 = 0.02;
+/// How many rows are demosaiced at a time, and how far around them is read.
+const STRIP: usize = 64;
+const REACH: usize = 6;
 
+/// A Bayer mosaic to a picture. Green goes where it is missing along the rows or
+/// along the columns, whichever its difference from the other colour changes
+/// less along, and red and blue by their differences from it; in square roots,
+/// where an edge is as far from the bright side as from the dark one.
+pub fn demosaic(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usize, h: usize) -> Image {
+    // Past the sensor's edge it is mirrored, which keeps the colours in step.
+    let mirror = |i: i64, n: usize| -> usize {
+        let last = n as i64 - 1;
+        let i = i.abs();
+        (if i > last { 2 * last - i } else { i }).clamp(0, last) as usize
+    };
+    let (bw, reach) = (w + 2 * REACH, REACH as i64);
+    let columns: Vec<usize> = (0..bw).map(|x| mirror((x0 + x) as i64 - reach, cfa.w)).collect();
     let mut out = Image::new(w, h);
-    for y in 0..h {
-        let row = &phase[y & 1];
-        let interior_row = inside_y.contains(&y);
-        for x in 0..w {
-            let (c, red_beside) = row[x & 1];
-            let px = if interior_row && inside_x.contains(&x) {
-                let base = (y0 + y) * cfa.w + x0 + x;
-                let stride = cfa.w as i64;
-                malvar(|dx, dy| cfa.d[(base as i64 + dy * stride + dx) as usize], c, red_beside)
-            } else {
-                let (x, y) = (x as i64, y as i64);
-                malvar(|dx, dy| clamped(x + dx, y + dy), c, red_beside)
-            };
-            let i = (y * w + x) * 3;
-            out.d[i..i + 3].copy_from_slice(&px);
+    for (strip, rows) in out.d.chunks_mut(STRIP * w * 3).enumerate() {
+        let top = strip * STRIP;
+        let bh = rows.len() / (w * 3) + 2 * REACH;
+        // Which colour each place of the strip is: two by two, as `REACH` is even.
+        let phase: [[usize; 2]; 2] = std::array::from_fn(|y| std::array::from_fn(|x| {
+            pattern.color_at(y0 + top + y, x0 + x)
+        }));
+        let mut root = vec![0f32; bw * bh];
+        for (y, row) in root.chunks_exact_mut(bw).enumerate() {
+            let from = &cfa.d[mirror((y0 + top + y) as i64 - reach, cfa.h) * cfa.w..][..cfa.w];
+            for (v, x) in row.iter_mut().zip(&columns) {
+                let lifted = from[*x] + ROOT_FROM;
+                *v = lifted.abs().sqrt().copysign(lifted);
+            }
+        }
+        let green = green_of(&root, &phase, bw, bh);
+        for (y, line) in rows.chunks_exact_mut(w * 3).enumerate() {
+            let y = y + REACH;
+            for (x, px) in line.chunks_exact_mut(3).enumerate() {
+                let x = x + REACH;
+                let i = y * bw + x;
+                let own = phase[y & 1][x & 1];
+                let off = |j: usize| green[j] - root[j];
+                let mut rgb = [0f32; 3];
+                rgb[1] = green[i];
+                for c in [0, 2] {
+                    rgb[c] = if own == c {
+                        root[i]
+                    } else if own != 1 {
+                        green[i] - 0.25 * (off(i - bw - 1) + off(i - bw + 1)
+                                           + off(i + bw - 1) + off(i + bw + 1))
+                    } else if phase[y & 1][(x + 1) & 1] == c {
+                        green[i] - 0.5 * (off(i - 1) + off(i + 1))
+                    } else {
+                        green[i] - 0.5 * (off(i - bw) + off(i + bw))
+                    };
+                }
+                for (v, r) in px.iter_mut().zip(rgb) {
+                    *v = r * r.abs() - ROOT_FROM;
+                }
+            }
         }
     }
     out
 }
 
-/// One pixel of `demosaic`, reading the mosaic at offsets from it.
-#[inline(always)]
-fn malvar(at: impl Fn(i64, i64) -> f32, c: usize, red_beside: bool) -> [f32; 3] {
-    let centre = at(0, 0);
-    let (n1, s1, w1, e1) = (at(0, -1), at(0, 1), at(-1, 0), at(1, 0));
-    let (n2, s2, w2, e2) = (at(0, -2), at(0, 2), at(-2, 0), at(2, 0));
-    let (nw, ne, sw, se) = (at(-1, -1), at(1, -1), at(-1, 1), at(1, 1));
-
-    let cross = n1 + s1 + w1 + e1;
-    let diag = nw + ne + sw + se;
-    let far = n2 + s2 + w2 + e2;
-    let far_h = w2 + e2;
-    let far_v = n2 + s2;
-
-    if c == 1 || c == 3 {
-        let hori = (5.0 * centre + 4.0 * (w1 + e1) - (nw + ne + sw + se) - far_h
-            + 0.5 * far_v)
-            / 8.0;
-        let vert = (5.0 * centre + 4.0 * (n1 + s1) - (nw + ne + sw + se) - far_v
-            + 0.5 * far_h)
-            / 8.0;
-        if red_beside { [hori, centre, vert] } else { [vert, centre, hori] }
-    } else {
-        let g = (4.0 * centre + 2.0 * cross - far) / 8.0;
-        let other = (6.0 * centre + 2.0 * diag - 1.5 * far) / 8.0;
-        if c == 0 { [centre, g, other] } else { [other, g, centre] }
+/// The green everywhere in a strip, `w` by `h`, of which the outer `REACH` is
+/// only there to be read.
+fn green_of(root: &[f32], phase: &[[usize; 2]; 2], w: usize, h: usize) -> Vec<f32> {
+    // Green less the other colour, along the rows and along the columns.
+    let along = |step: usize| -> Vec<f32> {
+        let mut d = vec![0f32; w * h];
+        for y in 2..h - 2 {
+            for x in 2..w - 2 {
+                let i = y * w + x;
+                let guess = 0.5 * (root[i - step] + root[i] + root[i + step])
+                    - 0.25 * (root[i - 2 * step] + root[i + 2 * step]);
+                d[i] = if phase[y & 1][x & 1] == 1 { root[i] - guess } else { guess - root[i] };
+            }
+        }
+        d
+    };
+    let (across, down) = (along(1), along(w));
+    // How much that changes along its own way, over five by five.
+    let change = |d: &[f32], step: usize| -> Vec<f32> {
+        let mut g = vec![0f32; w * h];
+        for i in step..w * h - step {
+            g[i] = (d[i - step] - d[i + step]).abs();
+        }
+        let mut rows = vec![0f32; w * h];
+        for y in 0..h {
+            for x in 2..w - 2 {
+                let i = y * w + x;
+                rows[i] = g[i - 2] + g[i - 1] + g[i] + g[i + 1] + g[i + 2];
+            }
+        }
+        let mut sum = vec![0f32; w * h];
+        for i in 2 * w..w * (h - 2) {
+            sum[i] = rows[i - 2 * w] + rows[i - w] + rows[i] + rows[i + w] + rows[i + 2 * w];
+        }
+        sum
+    };
+    let (by_row, by_column) = (change(&across, 1), change(&down, w));
+    let smooth = |d: &[f32], i: usize, step: usize| {
+        0.125 * (d[i - 2 * step] + 2.0 * (d[i - step] + d[i] + d[i + step]) + d[i + 2 * step])
+    };
+    let mut green = root.to_vec();
+    for y in REACH - 1..h - REACH + 1 {
+        for x in REACH - 1..w - REACH + 1 {
+            if phase[y & 1][x & 1] == 1 {
+                continue;
+            }
+            let i = y * w + x;
+            let weight = |c: f32| 1.0 / ((c + 1e-4) * (c + 1e-4));
+            let (r, c) = (weight(by_row[i]), weight(by_column[i]));
+            green[i] = root[i] + (r * smooth(&across, i, 1) + c * smooth(&down, i, w)) / (r + c);
+        }
     }
+    green
 }
 
 // Orientation
@@ -1041,6 +1095,27 @@ mod tests {
             }
         }
         method(&plane, cfa, 0, 0, truth.w, truth.h)
+    }
+
+    /// A sharp edge between two greys, at any angle, comes out with no ring
+    /// around it and hardly any colour.
+    #[test]
+    fn a_sharp_edge_gets_no_ring_and_no_colour() {
+        let cfa = CFA::new("RGGB");
+        let (w, h) = (96usize, 96usize);
+        for angle in [0.0f32, 0.3, 0.785, 1.2, 1.571] {
+            let (s, c) = angle.sin_cos();
+            let mut plane = Plane::new(w, h);
+            for (i, v) in plane.d.iter_mut().enumerate() {
+                let (x, y) = ((i % w) as f32 - 48.0, (i / w) as f32 - 48.0);
+                *v = if x * c + y * s > 0.0 { 0.8 } else { 0.02 };
+            }
+            let out = demosaic(&plane, &cfa, 8, 8, 80, 80);
+            let (lo, hi) = out.d.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+            assert!(lo > -0.03 && hi < 1.1, "at {angle} it rang from {lo} to {hi}");
+            let coloured = out.px().iter().map(|p| (p[0] - p[2]).abs()).sum::<f32>() / 6400.0;
+            assert!(coloured < 0.006, "at {angle} it was coloured by {coloured}");
+        }
     }
 
     /// A flat field has one right answer and every interpolator must find it.

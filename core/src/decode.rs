@@ -31,6 +31,8 @@ pub struct Meta {
     /// How far away the lens was focused, in metres; zero when the file does
     /// not say, infinite at infinity.
     pub focus_m: f32,
+    /// The noise the sensor's values had before deep noise reduction, when it ran.
+    pub denoised: Option<crate::denoise::Noise>,
     /// Whether the file's own gain maps have evened the lens's shading already.
     pub shading_evened: bool,
     /// How many stops of exposure a merged frame was put together from; zero
@@ -44,8 +46,6 @@ pub struct Meta {
 pub struct Decoded {
     pub img: Image,
     pub meta: Meta,
-    /// What deep noise reduction measured, when it ran.
-    pub denoised: Option<crate::denoise::Noise>,
     /// How near each pixel came to clipping on the sensor, in 255ths of the
     /// ceiling of its fullest channel, in the same orientation as `img`. Empty
     /// unless asked for: only a merge needs it, because after the colour
@@ -154,7 +154,7 @@ fn embedded_lens(bytes: &[u8], make: &str) -> Option<crate::lensdb::Embedded> {
 
 /// Sensor values to linear sRGB: levels, (noise reduction,) white balance,
 /// demosaic, highlight reconstruction, colour matrix, orientation.
-fn develop_raw(raw: &raw::Raw, meta: Meta, denoiser: Option<Denoiser>) -> Decoded {
+fn develop_raw(raw: &raw::Raw, mut meta: Meta, denoiser: Option<Denoiser>) -> Decoded {
     // Black/white levels + camera white balance.
     // dcraw normalises the multipliers by the largest one, so no channel can
     // clip further than the raw already did.
@@ -165,7 +165,6 @@ fn develop_raw(raw: &raw::Raw, meta: Meta, denoiser: Option<Denoiser>) -> Decode
     }
 
     let (x0, y0, w, h) = raw.area;
-    let mut denoised = None;
     let mut cam = match &raw.layout {
         raw::Layout::Mosaic(cfa) => {
             let mut cfa_plane = raw.normalised_mosaic(cfa);
@@ -173,7 +172,7 @@ fn develop_raw(raw: &raw::Raw, meta: Meta, denoiser: Option<Denoiser>) -> Decode
             // Before white balance: the network was trained on the sensor's
             // own noise, with no channel scaled yet.
             if let Some(d) = denoiser {
-                denoised = crate::denoise::denoise(&mut cfa_plane, cfa, raw.area, d.net, d.progress);
+                meta.denoised = crate::denoise::denoise(&mut cfa_plane, cfa, raw.area, d.net, d.progress);
             }
             raw.even_out(&mut cfa_plane);
             for (y, row) in cfa_plane.d.chunks_exact_mut(raw.width).enumerate() {
@@ -231,7 +230,7 @@ fn develop_raw(raw: &raw::Raw, meta: Meta, denoiser: Option<Denoiser>) -> Decode
         o => o,
     };
     let saturation = orient_plane(saturation, cam.w, cam.h, orientation);
-    Decoded { img: orient(cam, orientation), meta, denoised, saturation }
+    Decoded { img: orient(cam, orientation), meta, saturation }
 }
 
 /// A small picture of the file for a filmstrip, from the JPEG the camera

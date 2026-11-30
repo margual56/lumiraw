@@ -529,7 +529,22 @@ pub extern "C" fn ar_merge_add(name_ptr: *const u8, name_len: usize, ptr: *const
                                len: usize) -> i32 {
     let name = text_at(name_ptr, name_len);
     progress(0.1, "decoding");
-    let added = BRACKET.with(|b| b.borrow_mut().add(&name, unsafe { slice(ptr, len) }));
+    merge_added(&name, BRACKET.with(|b| b.borrow_mut().add(&name, unsafe { slice(ptr, len) })))
+}
+
+/// The same with deep noise reduction on its mosaic; see `ar_open_denoised`.
+#[no_mangle]
+pub extern "C" fn ar_merge_add_denoised(name_ptr: *const u8, name_len: usize, ptr: *const u8,
+                                        len: usize) -> i32 {
+    let name = text_at(name_ptr, name_len);
+    progress(0.02, "denoise");
+    let mut told = |f: f32| progress(0.02 + 0.93 * f, "denoise");
+    merge_added(&name, BRACKET.with(|b| {
+        b.borrow_mut().add_denoised(&name, unsafe { slice(ptr, len) }, &mut told)
+    }))
+}
+
+fn merge_added(name: &str, added: Result<crate::FrameInfo, crate::DecodeError>) -> i32 {
     match added {
         Ok(f) => {
             let count = BRACKET.with(|b| b.borrow().len());
@@ -539,7 +554,7 @@ pub extern "C" fn ar_merge_add(name_ptr: *const u8, name_len: usize, ptr: *const
             progress(1.0, "done");
             0
         }
-        Err(e) => set_decode_error(&name, e),
+        Err(e) => set_decode_error(name, e),
     }
 }
 

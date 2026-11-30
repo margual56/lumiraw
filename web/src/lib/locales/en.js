@@ -560,6 +560,7 @@ export default {
   'merge.alignHint': 'For a bracket shot by hand. Off if it was on a tripod and nothing moved.',
   'merge.deghost': 'Remove ghosts',
   'merge.deghostHint': 'For leaves, people and anything else that moved. Higher is cleaner, but noisier in those areas.',
+  'merge.deepHint': 'A small neural network cleans every frame first. Up to a minute a frame at 24 MP, and the picture may come out brighter.',
   'merge.deghostOff': 'off',
   'merge.run': 'Merge these frames',
   'merge.running': 'Merging…',

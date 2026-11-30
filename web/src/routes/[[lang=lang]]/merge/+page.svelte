@@ -21,6 +21,7 @@
    *  the module holds them in this same order. */
   let frames = $state([]);
   let align = $state(true);
+  let deep = $state(false);     // deep noise reduction on every frame
   // Automatic by default: the merge can measure how much of the scene actually
   // moved, and a fixed setting cannot. The slider is still here to overrule it.
   let deghostAuto = $state(true);
@@ -162,14 +163,14 @@
   }
 
   /** Decode frames into the exposure merge, one at a time. */
-  async function decodeAll(entries) {
+  async function decodeAll(entries, deep = false) {
     for (const { file } of entries) {
       app.busy = true;
       app.busyKey = 'busy.mergeAdd';
       app.busyParams = { file: file.name };
       try {
-        const info = await api.mergeAdd(file);
-        frames = [...frames, { ...info, file, uid: ++uid }];
+        const info = await api.mergeAdd(file, { deep });
+        frames = [...frames, { ...info, file, deep, uid: ++uid }];
         await check();
       } catch (err) {
         error = errorText(err);
@@ -256,6 +257,16 @@
     app.busyKey = 'busy.merge';
     app.busyParams = {};
     try {
+      // Read again, now that the bracket is settled: it takes a while a frame.
+      if (frames.some((f) => !!f.deep !== deep)) {
+        const files = frames;
+        frames = [];
+        await api.mergeReset();
+        await decodeAll(files, deep);
+        if (frames.length < files.length) return;
+        app.busy = true;
+        app.busyKey = 'busy.merge';
+      }
       const info = await api.mergeFinish({ align, deghost: deghostAuto ? -1 : deghost });
       // The module hands its frames to the merge and keeps nothing, so the list
       // has to go with them.
@@ -470,6 +481,13 @@
             </span>
           </label>
           {#if !stacking}
+          <label class="option flex items-start gap-2.5">
+            <input type="checkbox" bind:checked={deep} />
+            <span>
+              <strong>{t('finish.deep')}</strong>
+              <small>{t('merge.deepHint')}</small>
+            </span>
+          </label>
           <div class="option slider">
             <div class="row">
               <strong>{t('merge.deghost')}</strong>

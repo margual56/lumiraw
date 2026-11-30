@@ -1,7 +1,9 @@
 //! Several exposures of one scene, merged into one photograph with more range.
 
 use crate::{DecodeError, Finding, Lenses, MergeNotes, MergeOptions, Photo, Progress};
+use lumiraw_core::decode::Denoiser;
 use lumiraw_core::merge::{self, Frame};
+use lumiraw_core::models;
 use serde_json::{json, Value};
 
 /// What was learned about a frame on adding it, for the interface's list.
@@ -40,9 +42,22 @@ impl Bracket {
 
     /// Decode a frame and add it.
     pub fn add(&mut self, name: &str, bytes: &[u8]) -> Result<FrameInfo, DecodeError> {
-        let frame = Frame::open(name, bytes)?;
+        Ok(self.push(Frame::open(name, bytes)?))
+    }
+
+    /// `add`, with deep noise reduction on the raw mosaic first; see
+    /// `open_denoised`.
+    pub fn add_denoised(&mut self, name: &str, bytes: &[u8], progress: &mut dyn FnMut(f32))
+                        -> Result<FrameInfo, DecodeError> {
+        let frame = models::with("denoiser", |net| {
+            Frame::open_with(name, bytes, Some(Denoiser { net, progress }))
+        }).map_err(DecodeError::undecodable)??;
+        Ok(self.push(frame))
+    }
+
+    fn push(&mut self, frame: Frame) -> FrameInfo {
         let info = FrameInfo {
-            name: name.to_string(),
+            name: frame.name.clone(),
             width: frame.linear.w,
             height: frame.linear.h,
             iso: frame.meta.iso,
@@ -52,7 +67,7 @@ impl Bracket {
             exposure: frame.exposure(),
         };
         self.frames.push(frame);
-        Ok(info)
+        info
     }
 
     /// Drop a frame, without decoding the others again. False if there is no

@@ -559,6 +559,7 @@ export default {
   'merge.alignHint': 'Para un horquillado hecho a pulso. Desactívalo si fue con trípode y nada se movió.',
   'merge.deghost': 'Quitar fantasmas',
   'merge.deghostHint': 'Para hojas, gente y todo lo que se movió. Más alto queda más limpio, pero con más ruido en esas zonas.',
+  'merge.deepHint': 'Una pequeña red neuronal limpia antes cada toma. Tarda hasta un minuto por toma con 24 MP, y la foto puede salir más clara.',
   'merge.deghostOff': 'desactivado',
   'merge.run': 'Fusionar estas tomas',
   'merge.running': 'Fusionando…',

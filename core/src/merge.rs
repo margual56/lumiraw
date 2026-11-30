@@ -18,7 +18,13 @@ pub struct Frame {
 
 impl Frame {
     pub fn open(name: &str, bytes: &[u8]) -> Result<Frame, decode::DecodeError> {
-        let decoded = decode::decode(bytes, None)?;
+        Self::open_with(name, bytes, None)
+    }
+
+    /// `open`, with deep noise reduction on the raw mosaic when `denoiser` is given.
+    pub fn open_with(name: &str, bytes: &[u8], denoiser: Option<decode::Denoiser>)
+                     -> Result<Frame, decode::DecodeError> {
+        let decoded = decode::decode(bytes, denoiser)?;
         Ok(Frame { name: name.to_string(), linear: decoded.img, meta: decoded.meta,
                    exif: decode::collect_exif(bytes), saturation: decoded.saturation })
     }
@@ -665,7 +671,10 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
 
     // What the sensor's own noise looks like in this frame, which is what the
     // deghosting threshold is denominated in.
-    let k = shot_noise_constant(&frames[reference].linear);
+    // What deep noise reduction left is not noise, but no nearer the truth than
+    // the noise would let it be.
+    let k = shot_noise_constant(&frames[reference].linear)
+        .max(frames[reference].meta.denoised.map_or(0.0, |n| n.gain.sqrt()));
     let moved = Moved { half_w: (w / 2).max(1), half_h: (h / 2).max(1), aside };
     let sigmas = match options.deghost {
         // The control, mapped onto the thing it was always trying to say.

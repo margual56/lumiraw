@@ -201,6 +201,9 @@ function encodedBytes() {
 }
 
 // Operations
+/** The call that adds a frame to a merge, likewise. */
+const adder = (deep) => (deep ? wasm.ar_merge_add_denoised : wasm.ar_merge_add);
+
 /** The open call for a photograph: with deep noise reduction on its mosaic,
  *  or without. */
 const opener = (deep) => (deep ? wasm.ar_open_denoised : wasm.ar_open);
@@ -242,7 +245,7 @@ async function replayMerge() {
   wasm.ar_merge_reset();
   for (const frame of session.frames) {
     withBytes(new Uint8Array(frame.buffer), (p, n) =>
-      withString(frame.name, (np, nl) => wasm.ar_merge_add(np, nl, p, n)));
+      withString(frame.name, (np, nl) => adder(frame.deep)(np, nl, p, n)));
   }
   if (session.merged) {
     wasm.ar_merge_finish(session.merged.align ? 1 : 0, session.merged.deghost ?? -1);
@@ -514,14 +517,15 @@ async function exportImage({ settings, format, quality, max_size, original_name,
   return { blob, filename: `${stem}.${info.ext ?? 'webp'}`, captured: info.captured ?? null };
 }
 
-async function mergeAdd({ name, buffer }) {
+async function mergeAdd({ name, buffer, deep = false }) {
+  if (deep) await ensureModel('denoiser');
   const bytes = new Uint8Array(buffer);
   const ptr = copyIn(bytes);
-  const rc = withString(name, (np, nl) => wasm.ar_merge_add(np, nl, ptr, bytes.length));
+  const rc = withString(name, (np, nl) => adder(deep)(np, nl, ptr, bytes.length));
   wasm.ar_free(ptr, bytes.length);
   const info = readJson();
   if (rc !== 0) fail(info);
-  session.frames.push({ name, buffer });
+  session.frames.push({ name, buffer, deep });
   return info;
 }
 

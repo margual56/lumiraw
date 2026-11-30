@@ -203,9 +203,10 @@ export const mergeReset = () => call('mergeReset');
 export const mergeRemove = (index) => call('mergeRemove', { index });
 export const mergeCheck = () => call('mergeCheck');
 
-export async function mergeAdd(file) {
+/** `deep` runs the deep noise reduction on the frame's mosaic first. */
+export async function mergeAdd(file, { deep = false } = {}) {
   const buffer = await file.arrayBuffer();
-  return call('mergeAdd', { name: file.name, buffer }, {}, [buffer]);
+  return call('mergeAdd', { name: file.name, buffer, deep }, {}, [buffer]);
 }
 
 export async function mergeFinish(options) {

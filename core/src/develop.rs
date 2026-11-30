@@ -136,15 +136,10 @@ impl Development {
                      denoiser: Option<decode::Denoiser>) -> Result<Development, decode::DecodeError> {
         let asked = denoiser.is_some();
         let d = decode::decode(bytes, denoiser)?;
+        let denoised = d.meta.denoised;
         let mut dev = Self::from_frame(filename, d.img, d.meta, decode::collect_exif(bytes), db);
         dev.saturation = d.saturation;
-        dev.deep_denoise = asked.then_some(d.denoised);
-        // The ISO no longer says how noisy the frame is. Only the noise
-        // measured on the cleaned frame decides from here, or the usual noise
-        // reduction would smear what the network already cleaned.
-        if d.denoised.is_some() {
-            dev.profile.noise_prior = 0.0;
-        }
+        dev.deep_denoise = asked.then_some(denoised);
         Ok(dev)
     }
 

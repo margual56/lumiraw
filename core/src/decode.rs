@@ -166,6 +166,7 @@ fn develop_raw(raw: &raw::Raw, meta: Meta, denoiser: Option<Denoiser>) -> Decode
     let mut cam = match &raw.layout {
         raw::Layout::Mosaic(cfa) => {
             let mut cfa_plane = raw.normalised_mosaic(cfa);
+            mend_hot(&mut cfa_plane, cfa);
             // Before white balance: the network was trained on the sensor's
             // own noise, with no channel scaled yet.
             if let Some(d) = denoiser {
@@ -696,6 +697,44 @@ pub fn demosaic_pattern(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usi
     out
 }
 
+/// How many times what is around it a hot photosite reads, and how far over it.
+const HOT_TIMES: f32 = 3.0;
+const HOT_OVER: f32 = 0.004;
+
+/// Put the middle of its own colour's neighbours in place of every hot photosite
+/// of a Bayer mosaic: one that stands out alone from those of its colour and from
+/// the other colours beside it, which a star's light reaches too. How many.
+fn mend_hot(cfa: &mut Plane, pattern: &CFA) -> usize {
+    if pattern.width != 2 || pattern.height != 2 {
+        return 0;
+    }
+    let (w, h) = (cfa.w, cfa.h);
+    let mut found = Vec::new();
+    for y in 2..h.saturating_sub(2) {
+        for x in 2..w.saturating_sub(2) {
+            let i = y * w + x;
+            let v = cfa.d[i];
+            if v <= HOT_OVER {
+                continue;
+            }
+            let most = (v - HOT_OVER) / HOT_TIMES;
+            // Most are turned away by the first few.
+            let beside = [i - 1, i + 1, i - w, i + w, i - w - 1, i - w + 1, i + w - 1, i + w + 1];
+            let own = [i - 2, i + 2, i - 2 * w, i + 2 * w,
+                       i - 2 * w - 2, i - 2 * w + 2, i + 2 * w - 2, i + 2 * w + 2];
+            if beside.iter().chain(&own).all(|k| cfa.d[*k] < most) {
+                let mut near = own.map(|k| cfa.d[k]);
+                near.sort_by(f32::total_cmp);
+                found.push((i, 0.5 * (near[3] + near[4])));
+            }
+        }
+    }
+    for (i, v) in &found {
+        cfa.d[*i] = *v;
+    }
+    found.len()
+}
+
 /// Added to the sensor's values before their square root, which a Bayer mosaic is
 /// demosaiced in: noise around black stays clear of where it is steep.
 const ROOT_FROM: f32 = 0.02;
@@ -1095,6 +1134,31 @@ mod tests {
             }
         }
         method(&plane, cfa, 0, 0, truth.w, truth.h)
+    }
+
+    /// A photosite alone in the dark is mended; a star, which lights those beside
+    /// it, a lamp, and noise are not.
+    #[test]
+    fn a_hot_photosite_is_mended_and_a_star_is_not() {
+        let cfa = CFA::new("RGGB");
+        let dark = || {
+            let mut p = Plane::new(40, 40);
+            for (i, v) in p.d.iter_mut().enumerate() {
+                *v = 0.001 * (1.0 + 0.8 * ((i * 7919 % 101) as f32 / 101.0 - 0.5));
+            }
+            p
+        };
+        let mut noise = dark();
+        assert_eq!(mend_hot(&mut noise, &cfa), 0);
+        let mut hot = dark();
+        hot.d[20 * 40 + 20] = 0.3;
+        assert_eq!(mend_hot(&mut hot, &cfa), 1);
+        assert!(hot.d[20 * 40 + 20] < 0.002);
+        let mut star = dark();
+        for (dx, dy, v) in [(0i32, 0i32, 0.3f32), (1, 0, 0.14), (-1, 0, 0.14), (0, 1, 0.14), (0, -1, 0.14)] {
+            star.d[((20 + dy) * 40 + 20 + dx) as usize] = v;
+        }
+        assert_eq!(mend_hot(&mut star, &cfa), 0);
     }
 
     /// A sharp edge between two greys, at any angle, comes out with no ring

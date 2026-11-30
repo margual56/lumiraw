@@ -311,9 +311,6 @@ const AGREE_CAP: f32 = 0.8;
 const AGREE_ASIDE: f32 = 0.5;
 /// The least of the reference's noise a brighter frame is taken to have.
 const AGREE_LEAST: f32 = 0.25;
-/// The power of its agreement a reading is weighted by, high enough that a
-/// much brighter frame which disagrees cannot outvote the reference.
-const AGREE_POWER: i32 = 8;
 /// What not agreeing costs a frame as the last resort for a pixel.
 const GHOST_LAST: f32 = 4.0;
 // Less of the frame than this disagreeing is not a moving subject, it is the
@@ -569,7 +566,7 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
                 let px = src_px[sy * w + sx];
                 let level = px[0].max(px[1]).max(px[2]);
                 let agree = agreed_at(&agrees, x, y);
-                let here = signal(level) * snr[j] * agree.powi(AGREE_POWER);
+                let here = signal(level) * counts_for(snr[j], snr[reference], agree);
                 if here > 0.0 {
                     let room = frame.headroom_at(sy * w + sx, px);
                     for c in 0..3 {
@@ -742,6 +739,18 @@ fn visit(frames: &[Frame], shifts: &[(i32, i32)], reference: usize, scale: &[f32
             look((y * w + x) * 3, level, [px[0] * s, px[1] * s, px[2] * s]);
         }
     }
+}
+
+/// What a frame worth `own` counts for where it agrees with the reference, worth
+/// `reference`, by `agree`. Being given more light counts for less the more it is
+/// doubted, and at `AGREE_ASIDE` for nothing: however wide the bracket is, a
+/// frame in doubt does not outvote the reference.
+fn counts_for(own: f32, reference: f32, agree: f32) -> f32 {
+    if agree >= 1.0 {
+        return own;
+    }
+    let advantage = (own / reference).max(1.0);
+    own / advantage * advantage.powf(kit::smoothstep(AGREE_ASIDE, 1.0, agree)) * agree.powi(4)
 }
 
 /// How far a frame agrees with the reference at a pixel, if it was asked to.
@@ -2167,6 +2176,25 @@ mod tests {
                 "the merge decided to remove nothing without saying so");
         assert_eq!(notes.ghosted, 0.0, "the merge was substituted into on a static scene");
         assert_eq!(notes.deghost_used, 0.0);
+    }
+
+    /// A doubted frame never outvotes the reference, however much more light it
+    /// was given, and a trusted one counts in full.
+    #[test]
+    fn a_frame_in_doubt_does_not_outvote_the_reference() {
+        for stops in [1.0f32, 4.0, 8.0, 12.0] {
+            let own = stops.exp2();
+            assert_eq!(counts_for(own, 1.0, 1.0), own);
+            assert!(counts_for(own, 1.0, AGREE_ASIDE) < 0.1, "{stops} stops");
+            let mut last = 0.0;
+            for i in 0..=100 {
+                let now = counts_for(own, 1.0, i as f32 / 100.0);
+                assert!(now >= last, "counts for less the more it agrees");
+                last = now;
+            }
+        }
+        // A dimmer frame than the reference has no advantage to lose.
+        assert!(counts_for(0.25, 1.0, 0.99) <= 0.25);
     }
 
     /// A frame that moved does not cover the reference's edges, where it cannot

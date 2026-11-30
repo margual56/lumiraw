@@ -116,13 +116,14 @@ pub fn preset_by_name(name: &str) -> Preset {
 
 /// Every automatic correction the user is allowed to switch off, in the order
 /// the pipeline applies them.
-pub const TOGGLES: [(&str, &str, &str, &str); 13] = [
+pub const TOGGLES: [(&str, &str, &str, &str); 14] = [
     ("lens_vignetting", "Vignetting", "Lens", "vignetting"),
     ("lens_distortion", "Distortion", "Lens", "distortion"),
     ("lens_tca", "Chromatic aberration", "Lens", "chromatic aberration"),
     ("white_balance", "White balance", "Colour", "white balance"),
     ("exposure", "Exposure", "Tone", "exposure"),
     ("tone_map", "Local tone mapping", "Tone", "tone mapping"),
+    ("blue", "Blues", "Colour", "blues"),
     ("levels", "Black & white point", "Tone", "levels"),
     ("contrast", "Contrast", "Tone", "contrast"),
     ("vibrance", "Vibrance", "Colour", "vibrance"),
@@ -1466,6 +1467,12 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
     let top_lightness = range.top_lightness();
     let n = img.w * img.h;
     let Lab { l: mut lightness, mut a, mut b } = Lab::from_rgb(img);
+    let blue = s.on("blue");
+    if blue {
+        report.add("blues", json!({"applied": true}));
+    } else {
+        report.skipped("blues", "switched_off", json!({}));
+    }
     for i in 0..n {
         // A colour far enough outside sRGB can have positive luminance and
         // still land below zero lightness here.
@@ -1474,7 +1481,9 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
             a.d[i] = 0.0;
             b.d[i] = 0.0;
         }
-        (a.d[i], b.d[i]) = truer_blue(lightness.d[i], a.d[i], b.d[i]);
+        if blue {
+            (a.d[i], b.d[i]) = truer_blue(lightness.d[i], a.d[i], b.d[i]);
+        }
     }
 
     // Black/white point.

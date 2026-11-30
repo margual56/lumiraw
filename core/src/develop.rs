@@ -962,6 +962,7 @@ fn detail(key: &str, info: &Value) -> Value {
         "levels" => json!({"code": "levels", "params": {"black": g("black"), "white": g("white")}}),
         "contrast" => json!({"code": "contrast",
                              "params": {"amount": g("s_curve"), "spread": g("spread")}}),
+        "blue" => json!({"code": "blue"}),
         "vibrance" => json!({"code": "vibrance", "params": {"boost": g("final_boost")}}),
         "denoise_chroma" | "denoise_luma" => json!({"code": "denoise",
                              "params": {"blend": g("blend"), "radius": g("radius")}}),

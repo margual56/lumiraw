@@ -112,6 +112,8 @@ export function toggleSummary(detail) {
     case 'tone_map':
       return t(p.compression < 0.97 ? 'sum.tone_map.squeezed' : 'sum.tone_map.fits',
                { stops: n(p.stops, 1) });
+    case 'blue':
+      return t('sum.blue');
     case 'levels': {
       const wider = Math.round((1 / Math.max(p.white - p.black, 1e-3) - 1) * 100);
       return wider < 2 ? t('sum.levels.full') : t('sum.levels.stretched', { pct: wider });

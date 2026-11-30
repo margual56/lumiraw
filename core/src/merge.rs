@@ -524,9 +524,14 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
     notes.warps = warps.clone();
 
     // A frame given more light is a better measurement of the same radiance,
-    // and not by a little.
-    let brightest = scale.iter().cloned().fold(f32::MAX, f32::min);
-    let snr: Vec<f32> = scale.iter().map(|s| brightest / s).collect();
+    // and not by a little. Gain is not light, but it lifts the light over the
+    // noise the sensor is read with.
+    let brightest = (0..frames.len()).min_by(|a, b| scale[*a].total_cmp(&scale[*b])).unwrap_or(0);
+    let snr: Vec<f32> = (0..frames.len()).map(|j| {
+        let given = scale[brightest] / scale[j];
+        let iso = |j: usize| frames[j].meta.iso.max(1.0);
+        worth(given, iso(brightest) / iso(j))
+    }).collect();
 
     let n = w * h;
     let mut sum = vec![0f32; n * 3];
@@ -739,6 +744,17 @@ fn visit(frames: &[Frame], shifts: &[(i32, i32)], reference: usize, scale: &[f32
             look((y * w + x) * 3, level, [px[0] * s, px[1] * s, px[2] * s]);
         }
     }
+}
+
+/// How much of a deep shadow's noise is the sensor's being read, against the
+/// light's own, in the brightest frame.
+const READ_SHARE: f32 = 0.08;
+
+/// What a frame is worth against the brightest, given `exposure` times its
+/// exposure, `gain` times of it as light rather than as gain: the inverse of its
+/// noise in a deep shadow.
+fn worth(exposure: f32, gain: f32) -> f32 {
+    exposure * ((1.0 + READ_SHARE) / (1.0 / gain + READ_SHARE))
 }
 
 /// What a frame worth `own` counts for where it agrees with the reference, worth
@@ -2176,6 +2192,18 @@ mod tests {
                 "the merge decided to remove nothing without saying so");
         assert_eq!(notes.ghosted, 0.0, "the merge was substituted into on a static scene");
         assert_eq!(notes.deghost_used, 0.0);
+    }
+
+    /// With one sensitivity throughout, a frame is worth the light it was given;
+    /// with more of it and no more light, worth more only for its readout.
+    #[test]
+    fn gain_is_not_light() {
+        for stops in [-6.0f32, -2.0, 0.0] {
+            let e = stops.exp2();
+            assert_eq!(worth(e, 1.0), e);
+        }
+        let (low, high) = (worth(0.0625, 4.0), worth(0.25, 1.0));
+        assert!(low > 0.1 && low < high && high <= 0.25 + 1e-6, "{low} {high}");
     }
 
     /// A doubted frame never outvotes the reference, however much more light it

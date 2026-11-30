@@ -331,6 +331,15 @@ async function region({ settings, centre, width, height, proof = '' }) {
   return { ...info, bitmap, [TRANSFER]: [bitmap] };
 }
 
+/** The same for an HDR screen: a JPEG with a gain map. */
+async function regionHdr({ settings, centre, width, height }) {
+  const rc = settingsPointer(settings, (sp, sl) =>
+    wasm.ar_render_region_hdr(sp, sl, centre[0], centre[1], width, height));
+  const info = readJson();
+  if (rc !== 0) fail(info);
+  return { ...info, image: new Blob([encodedBytes()], { type: info.mime }) };
+}
+
 /** The 100 % view has closed; the module lets go of the full-size frame. */
 function releaseRegion() {
   wasm.ar_release_region();
@@ -589,7 +598,7 @@ async function stackFinish() {
   return ensureLenses(info);
 }
 
-const HANDLERS = { open, render, renderHdr, region, releaseRegion, thumbnail, preview, captured,
+const HANDLERS = { open, render, renderHdr, region, regionHdr, releaseRegion, thumbnail, preview, captured,
                    compare, looks, curves, match, skin, mask,
                    lutLoad, lutClear, profile, profileLoad, profileClear,
                    export: exportImage,

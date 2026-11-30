@@ -918,7 +918,7 @@ pub struct Vouched {
 /// Below this share of the darkest frame's ceiling a merged value was held.
 const HELD_BELOW: f32 = 0.95;
 /// From this share of the sensor's ceiling a channel's reading is in doubt.
-const CLIPPED_FROM: f32 = 0.9;
+pub(crate) const CLIPPED_FROM: f32 = 0.9;
 
 impl Vouched {
     /// The weights as an image, `[held, seen, clip]`, from a merged frame's own
@@ -940,14 +940,20 @@ impl Vouched {
         out
     }
 
-    /// The marks of a single raw, from how full its sensor was at each pixel of
-    /// `size`.
-    pub fn clipped(full: &[f32], size: &Image) -> Image {
-        let mut out = Image::new(size.w, size.h);
+    /// The marks of a single raw, from how full its sensor was at each pixel.
+    pub fn clipped(full: &[f32], w: usize, h: usize) -> Image {
+        let mut out = Image::new(w, h);
         for (m, f) in out.px_mut().iter_mut().zip(full) {
             m[2] = kit::smoothstep(CLIPPED_FROM, 1.0, *f);
         }
         out
+    }
+
+    /// The weights of a single raw, once its marks have been through the same.
+    pub fn from_clip(clip: &Plane) -> Vouched {
+        let n = clip.d.len();
+        Vouched { w: clip.w, held: vec![0; n], seen: vec![0; n],
+                  clip: clip.d.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect() }
     }
 
     /// The weights kept, a byte each, once the marks have been through

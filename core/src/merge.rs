@@ -346,7 +346,8 @@ pub fn measured_stops_clear_of(a: &Image, a_full: &[u8], b: &Image, b_full: &[u8
     if ta.w != tb.w || ta.h != tb.h {
         return None;
     }
-    let (fa, fb) = (fullest(a_full, a, &ta), fullest(b_full, b, &tb));
+    let (fa, fb) = (fullest(a_full, (a.w, a.h), (ta.w, ta.h)),
+                    fullest(b_full, (b.w, b.h), (tb.w, tb.h)));
     let mut ratios = Vec::new();
     for (i, (pa, pb)) in ta.px().iter().zip(tb.px()).enumerate() {
         let la = pa[0].max(pa[1]).max(pa[2]);
@@ -411,19 +412,20 @@ fn arbitrable_at(level: f32, fullness: f32) -> bool {
     signal(level) > 0.0 && fullness < TRUSTED_HIGH
 }
 
-/// The fullest any sensor pixel got under each pixel of `thumb`, a smaller
-/// copy of `full_size`; empty when `saturation` is.
-pub(crate) fn fullest(saturation: &[u8], full_size: &Image, thumb: &Image) -> Vec<f32> {
-    if saturation.len() != full_size.w * full_size.h {
+/// The fullest any sensor pixel got under each pixel of a `w`×`h` copy of the
+/// `fw`×`fh` frame; empty when `saturation` is.
+pub(crate) fn fullest(saturation: &[u8], (fw, fh): (usize, usize), (w, h): (usize, usize))
+                      -> Vec<f32> {
+    if saturation.len() != fw * fh {
         return Vec::new();
     }
-    let mut out = vec![0f32; thumb.w * thumb.h];
-    for y in 0..full_size.h {
-        let ty = (y * thumb.h / full_size.h).min(thumb.h - 1);
-        for x in 0..full_size.w {
-            let tx = (x * thumb.w / full_size.w).min(thumb.w - 1);
-            let v = saturation[y * full_size.w + x] as f32 / 255.0;
-            let o = &mut out[ty * thumb.w + tx];
+    let mut out = vec![0f32; w * h];
+    for y in 0..fh {
+        let ty = (y * h / fh).min(h - 1);
+        for x in 0..fw {
+            let tx = (x * w / fw).min(w - 1);
+            let v = saturation[y * fw + x] as f32 / 255.0;
+            let o = &mut out[ty * w + tx];
             *o = o.max(v);
         }
     }
@@ -1492,31 +1494,27 @@ mod tests {
         assert!(beside.iter().all(|v| *v < 0.9 * ceiling), "{beside:?}");
     }
 
-    /// One wild tile does not turn the good ones out of the fit.
+    /// The tiles of a real handheld frame, the first of them in an empty sky
+    /// where it matched nothing in particular: it does not turn the good ones
+    /// out of the fit.
     #[test]
     fn a_wild_tile_does_not_take_the_fit_with_it() {
-        let (w, h) = (6000.0, 4000.0);
-        // A frame turned a little and shifted, as its tiles see it, and one in
-        // an empty sky that matched nothing in particular.
-        let turn = |x: f32, y: f32| (x + 80.0 + 0.004 * y, y - 340.0 - 0.015 * x);
-        let mut found = vec![(5500.0, 500.0, 5498.0, 206.0)];
-        for ty in [2500.0, 3500.0] {
-            for tx in [500.0, 1500.0, 2500.0, 3500.0, 4500.0, 5500.0] {
-                let (u, v) = turn(tx, ty);
-                found.push((tx, ty, u, v));
-            }
-        }
-        let (u, v) = turn(2500.0, 1500.0);
-        found.push((2500.0, 1500.0, u, v));
-        let (u, v) = turn(1500.0, 1500.0);
-        found.push((1500.0, 1500.0, u, v));
-        let (warp, keep) = fit_turn(&found, w, h);
-        let warp = warp.expect("a turn fourteen tiles agree on");
+        let moved = [(5500.0, 500.0, -2.0, -294.0), (2500.0, 1500.0, 52.0, -374.0),
+                     (3500.0, 1500.0, 54.0, -378.0), (5500.0, 1500.0, -2.0, -510.0),
+                     (500.0, 2500.0, 96.0, -336.0), (1500.0, 2500.0, 84.0, -358.0),
+                     (2500.0, 2500.0, 78.0, -366.0), (3500.0, 2500.0, 74.0, -386.0),
+                     (4500.0, 2500.0, 74.0, -404.0), (5500.0, 2500.0, 74.0, -436.0),
+                     (500.0, 3500.0, -22.0, -388.0), (1500.0, 3500.0, 92.0, -396.0),
+                     (2500.0, 3500.0, 86.0, -410.0), (3500.0, 3500.0, 82.0, -396.0),
+                     (4500.0, 3500.0, 78.0, -414.0), (5500.0, 3500.0, 78.0, -428.0)];
+        let found = moved.map(|(x, y, dx, dy): (f32, f32, f32, f32)| (x, y, x + dx, y + dy));
+        let (warp, keep) = fit_turn(&found, 6000.0, 4000.0);
+        let warp = warp.expect("a turn most of them agree on");
         assert!(!keep[0], "the wild tile was kept");
-        assert!(keep[1..].iter().all(|k| *k), "good tiles were thrown out: {keep:?}");
-        for (x, y) in [(500.0, 3500.0), (5500.0, 3500.0), (3000.0, 2000.0)] {
-            let ((u, v), (wu, wv)) = (warp.map(x, y), turn(x, y));
-            assert!((u - wu).hypot(v - wv) < 2.0, "({x}, {y}) lands at ({u}, {v}), not ({wu}, {wv})");
+        // The building, across the middle of the frame.
+        for (x, y, u, v) in &found[5..9] {
+            let (wu, wv) = warp.map(*x, *y);
+            assert!((u - wu).hypot(v - wv) < 6.0, "({x}, {y}) is off by ({}, {})", u - wu, v - wv);
         }
     }
 

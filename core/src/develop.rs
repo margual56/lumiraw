@@ -229,10 +229,10 @@ impl Development {
     }
 
     /// Lens-corrected linear image at the requested size.
-    fn corrected(&mut self, s: &Settings, long_edge: Option<usize>, crop: bool, range: Range,
+    fn corrected(&mut self, s: &Settings, long_edge: Option<usize>, crop: bool,
                  progress: &mut Option<&mut dyn FnMut(f32, &str)>)
                  -> (Image, Map<String, Value>, Option<Rect>, Option<grade::Vouched>) {
-        let key = format!("{}|{range:?}", corrected_key(s, long_edge, crop));
+        let key = corrected_key(s, long_edge, crop);
         // The measurements travel with the cached proxy.
         if let Some((_, img, rect, infos, marks)) = self.cache.iter().find(|c| c.0 == key) {
             return (img.clone(), infos.clone(), *rect, marks.clone());
@@ -250,11 +250,6 @@ impl Development {
         let preset = profile::tune(&s.preset_obj(), &self.profile);
         let mut marks = (preset.keep_highlights && preset.bracket_floor > 0.0)
             .then(|| grade::Vouched::marks(&src, preset.bracket_floor));
-        // For an HDR picture of a single raw, what its sensor clipped.
-        if marks.is_none() && range == Range::Hdr && !self.saturation.is_empty() {
-            marks = Some(grade::Vouched::clipped(
-                &crate::merge::fullest(&self.saturation, &self.linear, &src), &src));
-        }
         if let Some(m) = &self.lens_for(s) {
             if s.on("lens_vignetting") {
                 if let Some(cb) = progress.as_mut() {
@@ -307,6 +302,34 @@ impl Development {
             self.cache.push((key, src.clone(), eff, infos.clone(), marks.clone()));
         }
         (src, infos, eff, marks)
+    }
+
+    /// What the sensor of a single raw clipped, for an HDR picture of it: put
+    /// through the lens and the framing as `corrected` puts `src`, at no more
+    /// than half the size, which is plenty for a mask and a quarter of the work.
+    /// None where nothing clipped.
+    fn clip_marks(&self, s: &Settings, long_edge: Option<usize>, crop: bool, src: &Image)
+                  -> Option<grade::Vouched> {
+        let (fw, fh) = (self.linear.w, self.linear.h);
+        if !self.saturation.iter().any(|v| *v as f32 / 255.0 > grade::CLIPPED_FROM) {
+            return None;
+        }
+        let edge = self.working_edge(s, long_edge, crop).unwrap_or(usize::MAX).min(fw.max(fh) / 2);
+        let scale = edge as f64 / fw.max(fh) as f64;
+        let size = |v: usize| ((v as f64 * scale).round() as usize).max(1);
+        let (w, h) = (size(fw), size(fh));
+        let full = crate::merge::fullest(&self.saturation, (fw, fh), (w, h));
+        let mut marks = grade::Vouched::clipped(&full, w, h);
+        if let Some(m) = &self.lens_for(s) {
+            if s.on("lens_distortion") || s.on("lens_tca") {
+                marks = lensdb::apply_geometry(&marks, m, s.on("lens_distortion"),
+                                               s.on("lens_tca")).0;
+            }
+        }
+        if !s.framing.is_identity() {
+            marks = geometry::apply(&marks, &s.framing, crop);
+        }
+        Some(grade::Vouched::from_clip(&kit::resize_plane(&marks.plane(2), src.w, src.h)))
     }
 
     /// Develop the picture.
@@ -395,7 +418,10 @@ impl Development {
         // `stats_rect`: the estimators measure only the picture, see
         // `corrected` and geometry::stats_view.
         let (src, lens_info, stats_rect, marks) =
-            self.corrected(settings, long_edge, crop, range, &mut progress);
+            self.corrected(settings, long_edge, crop, &mut progress);
+        let marks = marks.or_else(|| {
+            (range == Range::Hdr).then(|| self.clip_marks(settings, long_edge, crop, &src))?
+        });
         self.report_lens(settings, &lens_info, report);
 
         // Of the whole frame, not of what the framing kept of it.
@@ -509,7 +535,7 @@ impl Development {
         let fresh = !matches!(&self.full_frame, Some((k, spots, _, _)) if *k == key && *spots == settings.spots);
         if fresh {
             self.full_frame = None;
-            let (mut full, _, _, marks) = self.corrected(settings, None, true, Range::Sdr, &mut progress);
+            let (mut full, _, _, marks) = self.corrected(settings, None, true, &mut progress);
             crate::local::heal(&mut full, &settings.spots, None);
             self.full_frame = Some((key, settings.spots.clone(), full, marks));
         }

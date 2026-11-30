@@ -4,7 +4,7 @@
   import Slider from '$lib/components/Slider.svelte';
   import ColourOut from '$lib/components/ColourOut.svelte';
   import Section from '$lib/components/Section.svelte';
-  import { app, canHdr, exportSpace, exportsCmyk, exportsHdr } from '$lib/state.svelte.js';
+  import { app, exportSpace, exportsCmyk, exportsHdr, setSpace } from '$lib/state.svelte.js';
   import { NAME } from '$lib/brand.js';
   import { t, n, localized } from '$lib/i18n.svelte.js';
   import { lookLabel, formatLabel, stageText, errorText, saveFile } from '$lib/format.js';
@@ -147,17 +147,15 @@
       </select>
     </div>
 
-    {#if canHdr()}
-      <label class="check">
-        <input type="checkbox" checked={hdr}
-               onchange={(e) => (app.colour.space = e.currentTarget.checked ? 'hdr' : 'srgb')} />
-        <span>{t('hdr.label')}<em>{t('hdr.hint')}</em></span>
-      </label>
-      {#if hdr}
-        <p class="hint small">{t(`hdr.in.${chosen}`)}</p>
-        {#if app.colour.proof}<p class="hint small">{t('hdr.proofed')}</p>
-        {:else if !bright}<p class="hint small">{t('hdr.screen')}</p>{/if}
-      {/if}
+    <label class="check">
+      <input type="checkbox" checked={hdr}
+             onchange={(e) => setSpace(e.currentTarget.checked ? 'hdr' : 'srgb')} />
+      <span>{t('hdr.label')}<em>{t('hdr.hint')}</em></span>
+    </label>
+    {#if hdr}
+      <p class="hint small">{t(`hdr.in.${chosen}`)}</p>
+      {#if app.colour.proof}<p class="hint small">{t('hdr.proofed')}</p>
+      {:else if !bright}<p class="hint small">{t('hdr.screen')}</p>{/if}
     {/if}
 
     {#if lossy}

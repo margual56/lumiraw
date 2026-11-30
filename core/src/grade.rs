@@ -136,8 +136,9 @@ pub struct Decisions {
     pub exposure: f32,
     /// The tone map's compression, and the base level it pivots on (log2).
     pub tone: (f32, f32),
-    /// The tone map's shoulder, when it has one.
-    pub shoulder: Option<Shoulder>,
+    /// The level (log2) the tone map brought a merged bracket's bright areas
+    /// to before any shoulder, which each range's is fitted to.
+    pub bright: Option<f32>,
     /// Black and white point, when levels were applied.
     pub levels: Option<(f32, f32)>,
     /// The contrast curve's amount and pivot.
@@ -156,7 +157,7 @@ pub struct Decisions {
 
 impl Default for Decisions {
     fn default() -> Self {
-        Decisions { wb: None, exposure: 1.0, tone: (1.0, 0.0), shoulder: None, levels: None,
+        Decisions { wb: None, exposure: 1.0, tone: (1.0, 0.0), bright: None, levels: None,
                     contrast: (0.0, 0.5), vibrance: 1.0, air: None, held_back: 0.0,
                     lift: (0.0, 0.0, 0.0) }
     }
@@ -690,12 +691,13 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
                                  "given_back_ev": round_to(given, 2)}));
     // Compression keeps the order of the base levels, so the percentile of the
     // compressed light is the compressed percentile.
-    let shoulder = match bright {
-        Some(b) if p.keep_highlights => Shoulder::fitting(anchor + (b - anchor) * factor),
-        Some(_) => None,
-        None => d.shoulder,
-    };
-    d.shoulder = shoulder;
+    if let Some(b) = bright {
+        d.bright = p.keep_highlights.then_some(anchor + (b - anchor) * factor);
+    }
+    let shoulder = d.bright.and_then(|b| match range {
+        Range::Sdr => Shoulder::fitting(b, range),
+        Range::Hdr => Shoulder::fitting(relaxed(b + given, factor, HDR_BRACKET_KNEE), range),
+    });
     let info = match shoulder {
         Some(s) => with(info, json!({"shoulder_knee": round_to(s.knee.exp2(), 3),
                                      "shoulder_bend": round_to(s.bend, 3)})),
@@ -706,18 +708,24 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
         && shoulder.is_none() && held.is_none() {
         return factor;
     }
-    let ceiling = HeldCeiling::new();
+    let ceiling = HeldCeiling::new(range);
+    // What the guard held back was for an ordinary screen's white: an HDR one
+    // has room for it, so a bracket's highlights get back what its middle does.
+    let give_all = range == Range::Hdr && p.keep_highlights;
+    let hdr_knee = if p.keep_highlights { HDR_BRACKET_KNEE } else { HDR_KNEE };
 
     for (i, px) in img.px_mut().iter_mut().enumerate() {
         let detail = log_y.d[i] - base.d[i];
-        let given_here = if given > 0.0 {
+        let given_here = if give_all {
+            given
+        } else if given > 0.0 {
             given * (1.0 - kit::smoothstep(from, to, base.d[i]))
         } else {
             0.0
         };
         let mut level = anchor + (base.d[i] - anchor) * factor + given_here;
         if range == Range::Hdr {
-            level = relaxed(level, factor);
+            level = relaxed(level, factor, hdr_knee);
         }
         let mut new_log = shoulder.map_or(level, |s| s.apply(level)) + detail * detail_boost;
         // What the dark frames held is rolled off under white here, detail
@@ -770,12 +778,16 @@ const HELD_FLOOR: f32 = 0.65;
 /// the same; what is brighter than it is what HDR has room for.
 const HDR_KNEE: f32 = 0.5;
 
-/// A compressed level (log2), with the compression let go of above the knee:
+/// Where the compression is let go of in a merged bracket: middle grey, since
+/// the light above it is what the bracket was shot for.
+const HDR_BRACKET_KNEE: f32 = 0.15;
+
+/// A compressed level (log2), with the compression let go of above a knee:
 /// untouched at it, smooth through it, and a stop or two past it as far apart
 /// as the scene was.
 #[inline]
-fn relaxed(level: f32, factor: f32) -> f32 {
-    let x = level - HDR_KNEE.log2();
+fn relaxed(level: f32, factor: f32, knee: f32) -> f32 {
+    let x = level - knee.log2();
     if x <= 0.0 { level } else { level + (1.0 / factor.max(0.1) - 1.0) * x * x / (x + 1.0) }
 }
 
@@ -854,6 +866,10 @@ const SHOULDER_KNEE: f32 = 0.3;
 /// 80 %, which leaves room for the detail riding on them.
 const SHOULDER_TOP: f32 = 0.5;
 
+/// The same on an HDR screen: the HDR curve shows 3 at a little over twice
+/// white, short of where it starts to roll off.
+const HDR_SHOULDER_TOP: f32 = 3.0;
+
 /// A roll-off on the tone map's large-scale light above a knee, for a merged
 /// bracket: the exposure is set for the shadows the bright frames held, and
 /// this brings down the highlights the dark frames held, with their detail
@@ -868,8 +884,11 @@ pub struct Shoulder {
 impl Shoulder {
     /// The shoulder that brings `bright` (log2) to the top, or none when it
     /// is there already.
-    fn fitting(bright: f32) -> Option<Shoulder> {
-        let (knee, top) = (SHOULDER_KNEE.log2(), SHOULDER_TOP.log2());
+    fn fitting(bright: f32, range: Range) -> Option<Shoulder> {
+        let (knee, top) = match range {
+            Range::Sdr => (SHOULDER_KNEE.log2(), SHOULDER_TOP.log2()),
+            Range::Hdr => (HDR_KNEE.log2(), HDR_SHOULDER_TOP.log2()),
+        };
         let (x, t) = (bright - knee, top - knee);
         (x > t).then(|| Shoulder { knee, bend: (x / t - 1.0) / x })
     }
@@ -941,10 +960,11 @@ impl Vouched {
     }
 
     /// Hold a finished development, display-linear, to what the frames
-    /// vouched for: a held pixel's channels under white, a seen pixel's
+    /// vouched for: a held pixel's channels under the range's top, a seen pixel's
     /// luminance over black. Both are soft, so that what was already clear of
     /// them barely moves and nothing that was in order turns over.
-    pub fn enforce(&self, img: &mut Image) -> (usize, usize) {
+    pub fn enforce(&self, img: &mut Image, range: Range) -> (usize, usize) {
+        let (peak, white) = (range.peak(), range.top_lightness());
         let (mut capped, mut lifted) = (0, 0);
         for (i, px) in img.px_mut().iter_mut().enumerate() {
             let (h, s) = (self.held[i] as f32 / 255.0, self.seen[i] as f32 / 255.0);
@@ -958,34 +978,37 @@ impl Vouched {
                 let m = s * SEEN_FLOOR_Y;
                 let target = (y.max(0.0).powi(4) + m.powi(4)).powf(0.25);
                 let add = target - y.max(0.0);
-                *px = px.map(|v| v.max(0.0) + add);
+                *px = range.to_srgb(range.primaries(*px).map(|v| v.max(0.0) + add));
                 lifted += 1;
             }
             let top = px[0].max(px[1]).max(px[2]);
-            if h > 0.0 && top > HELD_TOP_RGB - 0.06 {
-                let (mut l, mut a, mut b) = kit::rgb_to_oklab_px(px[0], px[1], px[2]);
-                // The same on the distance from white, in lightness.
-                let m = h * (1.0 - HELD_TOP_RGB.cbrt());
-                let x = (1.0 - l).max(0.0);
-                l = 1.0 - (x.powi(4) + m.powi(4)).powf(0.25);
+            if h > 0.0 && top > peak * (HELD_TOP_RGB - 0.06) {
+                let (mut l, a, b) = kit::rgb_to_oklab_px(px[0], px[1], px[2]);
+                // The same on the distance from the top, in lightness.
+                let m = h * white * (1.0 - HELD_TOP_RGB.cbrt());
+                let x = (white - l).max(0.0);
+                l = white - (x.powi(4) + m.powi(4)).powf(0.25);
                 // And the colour drawn in until every channel fits under the
                 // ceiling, keeping its hue and lightness.
-                let limit = 1.0 - h * (1.0 - HELD_TOP_RGB);
-                let fits = |k: f32| {
+                let limit = peak * (1.0 - h * (1.0 - HELD_TOP_RGB));
+                let bounded = |k: f32| {
                     let (r, g, bl) = kit::oklab_to_rgb_px(l, a * k, b * k);
+                    range.primaries([r, g, bl])
+                };
+                let fits = |k: f32| {
+                    let [r, g, bl] = bounded(k);
                     r.max(g).max(bl) <= limit
                 };
-                if !fits(1.0) {
+                let mut keep = 1.0;
+                if !fits(keep) {
                     let (mut lo, mut hi) = (0.0f32, 1.0f32);
                     for _ in 0..12 {
                         let mid = 0.5 * (lo + hi);
                         if fits(mid) { lo = mid } else { hi = mid }
                     }
-                    a *= lo;
-                    b *= lo;
+                    keep = lo;
                 }
-                let (r, g, bl) = kit::oklab_to_rgb_px(l, a, b);
-                *px = [r.clamp(0.0, limit), g.clamp(0.0, limit), bl.clamp(0.0, limit)];
+                *px = range.to_srgb(bounded(keep).map(|v| v.clamp(0.0, limit)));
                 capped += 1;
             }
         }
@@ -1014,13 +1037,26 @@ struct HeldCeiling {
 }
 
 impl HeldCeiling {
-    fn new() -> HeldCeiling {
-        // The scene level the curve takes to the top: the positive root of
-        // (t C - A) x² + (t D - B) x + t E = 0.
-        let [a, b, c, d, e] = FILMIC;
-        let t = HELD_TOP_DISPLAY;
-        let (qa, qb, qc) = (t * c - a, t * d - b, t * e);
-        let x = (-qb - (qb * qb - 4.0 * qa * qc).sqrt()) / (2.0 * qa);
+    fn new(range: Range) -> HeldCeiling {
+        let x = match range {
+            Range::Sdr => {
+                // The scene level the curve takes to the top: the positive root of
+                // (t C - A) x² + (t D - B) x + t E = 0.
+                let [a, b, c, d, e] = FILMIC;
+                let t = HELD_TOP_DISPLAY;
+                let (qa, qb, qc) = (t * c - a, t * d - b, t * e);
+                (-qb - (qb * qb - 4.0 * qa * qc).sqrt()) / (2.0 * qa)
+            }
+            Range::Hdr => {
+                // The HDR curve, undone: the roll-off, then the straight part.
+                let from = HDR_ROLL_OFF * kit::HDR_PEAK;
+                let room = kit::HDR_PEAK - from;
+                let t = (HELD_TOP_DISPLAY * kit::HDR_PEAK - from) / room;
+                let knee = curve(HDR_KNEE);
+                let slope = filmic_log_slope(HDR_KNEE) * knee / HDR_KNEE;
+                HDR_KNEE + (from + room * t / (1.0 - t) - knee) / slope
+            }
+        };
         let top = x.log2();
         HeldCeiling { knee: top - HELD_KNEE_STOPS, room: HELD_KNEE_STOPS }
     }
@@ -1578,7 +1614,7 @@ pub fn process(mut img: Image, settings: &Settings, args: ProcessArgs, report: &
     let mut out = apply_perceptual(&img, settings, &p, noise, args.sharpen_sigma, args.focus_sigma, args.render_scale, long_edge, &mut d, frozen,
                                report, args.stats_rect, range);
     if let Some(v) = &vouched {
-        let (capped, lifted) = v.enforce(&mut out);
+        let (capped, lifted) = v.enforce(&mut out, range);
         report.add("bracket bounds", json!({"capped": capped, "lifted": lifted}));
     }
     step(&mut progress, &mut mark);
@@ -1599,7 +1635,7 @@ mod tests {
                                        [0.3, 0.2, 0.1], [1.0, 1.0, 1.0]]);
         let before = img.clone();
         let v = Vouched { w: 4, held: vec![255, 0, 255, 0], seen: vec![0, 255, 255, 0] };
-        let (capped, lifted) = v.enforce(&mut img);
+        let (capped, lifted) = v.enforce(&mut img, Range::Sdr);
         assert_eq!((capped, lifted), (1, 1));
         let [held, seen, clear, unvouched] = [0, 1, 2, 3].map(|i| img.px()[i]);
         assert!(held.iter().all(|c| *c <= HELD_TOP_RGB + 1e-4), "{held:?}");
@@ -1620,14 +1656,14 @@ mod tests {
     #[test]
     fn the_hdr_curve_goes_on_from_the_ordinary_one() {
         assert_eq!(curve_hdr(0.3), curve(0.3));
-        assert_eq!(relaxed(HDR_KNEE.log2() - 1.0, 0.6), HDR_KNEE.log2() - 1.0);
+        assert_eq!(relaxed(HDR_KNEE.log2() - 1.0, 0.6, HDR_KNEE), HDR_KNEE.log2() - 1.0);
         let smooth = |f: &dyn Fn(f32) -> f32, at: f32| {
             let slope = |from: f32, to: f32| (f(to) - f(from)) / (to - from);
             let (a, b) = (slope(at - 0.01, at), slope(at, at + 0.01));
             assert!((a - b).abs() < 0.03 * a, "a kink at {at}: {a} then {b}");
         };
         smooth(&curve_hdr, HDR_KNEE);
-        smooth(&|x| relaxed(x, 0.6), HDR_KNEE.log2());
+        smooth(&|x| relaxed(x, 0.6, HDR_KNEE), HDR_KNEE.log2());
         let mut last = 0.0;
         for i in 0..4000 {
             let y = curve_hdr(i as f32 * 0.01);
@@ -1635,7 +1671,7 @@ mod tests {
             last = y;
         }
         // Far past it, the levels are as far apart as the scene's were.
-        let (a, b) = (relaxed(2.0 * 0.6, 0.6), relaxed(5.0 * 0.6, 0.6));
+        let (a, b) = (relaxed(2.0 * 0.6, 0.6, HDR_KNEE), relaxed(5.0 * 0.6, 0.6, HDR_KNEE));
         assert!((b - a - 3.0).abs() < 0.35, "{}", b - a);
     }
 
@@ -1643,7 +1679,7 @@ mod tests {
     /// knee alone, bends without a kink, and never arrives.
     #[test]
     fn the_held_ceiling_bends_without_a_kink_and_never_arrives() {
-        let c = HeldCeiling::new();
+        let c = HeldCeiling::new(Range::Sdr);
         assert_eq!(c.apply(c.knee - 1.0), c.knee - 1.0);
         let slope = (c.apply(c.knee + 1e-3) - c.knee) / 1e-3;
         assert!((slope - 1.0).abs() < 0.01, "a kink at the knee: {slope}");
@@ -1653,11 +1689,33 @@ mod tests {
         assert!((curve(top.exp2()) - HELD_TOP_DISPLAY).abs() < 1e-3);
     }
 
+    /// The same on an HDR screen, where a held highlight ends up short of the
+    /// peak and a bright area past white.
+    #[test]
+    fn an_hdr_screen_has_its_own_ceiling_and_shoulder() {
+        let c = HeldCeiling::new(Range::Hdr);
+        let top = (c.knee + c.room).exp2();
+        assert!((curve_hdr(top) - HELD_TOP_DISPLAY * kit::HDR_PEAK).abs() < 1e-2, "{}", curve_hdr(top));
+        let s = Shoulder::fitting(5.0, Range::Hdr).expect("six stops over the knee needs one");
+        assert_eq!(s.apply(HDR_KNEE.log2()), HDR_KNEE.log2());
+        assert!((s.apply(5.0).exp2() - HDR_SHOULDER_TOP).abs() < 1e-3);
+        assert!(curve_hdr(HDR_SHOULDER_TOP) > 2.0 && curve_hdr(HDR_SHOULDER_TOP) < HDR_ROLL_OFF * kit::HDR_PEAK);
+        assert!(Shoulder::fitting(HDR_SHOULDER_TOP.log2() - 0.1, Range::Hdr).is_none());
+        // Held pixels past the peak come back under it, in order.
+        let mut img = Image::new(2, 1);
+        img.px_mut().copy_from_slice(&[[kit::HDR_PEAK, 4.0, 1.0], [kit::HDR_PEAK; 3]]);
+        Vouched { w: 2, held: vec![255, 0], seen: vec![0, 0] }.enforce(&mut img, Range::Hdr);
+        let [held, free] = [img.px()[0], img.px()[1]];
+        assert!(Range::Hdr.primaries(held).iter().all(|v| *v <= kit::HDR_PEAK * HELD_TOP_RGB + 1e-3), "{held:?}");
+        assert!(held[0] > held[1] && held[1] > held[2]);
+        assert_eq!(free, [kit::HDR_PEAK; 3]);
+    }
+
     /// A merged bracket's shoulder leaves the shadows and midtones where the
     /// exposure put them and brings the highlights down to its top, smoothly.
     #[test]
     fn the_shoulder_fits_the_highlights_and_leaves_the_rest() {
-        let s = Shoulder::fitting(2.0).expect("two stops over white needs one");
+        let s = Shoulder::fitting(2.0, Range::Sdr).expect("two stops over white needs one");
         for level in [-6.0, -3.0, SHOULDER_KNEE.log2()] {
             assert_eq!(s.apply(level), level, "{level} was moved");
         }
@@ -1670,7 +1728,7 @@ mod tests {
         }
         let slope = (s.apply(SHOULDER_KNEE.log2() + 1e-3) - SHOULDER_KNEE.log2()) / 1e-3;
         assert!((slope - 1.0).abs() < 0.01, "a kink at the knee: {slope}");
-        assert!(Shoulder::fitting(SHOULDER_TOP.log2() - 0.1).is_none(), "nothing to fit");
+        assert!(Shoulder::fitting(SHOULDER_TOP.log2() - 0.1, Range::Sdr).is_none(), "nothing to fit");
     }
 
     /// Unmeasured skin keeps the broad default target, measured skin is narrower,

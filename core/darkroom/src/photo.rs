@@ -134,8 +134,7 @@ impl Photo {
     /// Size, camera, lens, capture profile and notes, and the export formats,
     /// as the interface shows them.
     pub fn describe(&self) -> Value {
-        kit::with(crate::with_formats(self.dev.describe()),
-                  serde_json::json!({"can_hdr": self.dev.can_hdr()}))
+        crate::with_formats(self.dev.describe())
     }
 
     /// Develop with these settings, cropped to the framing.
@@ -241,7 +240,6 @@ impl Photo {
     fn export_hdr(&mut self, edit: &Edit, export: &Export, modified: Option<&str>,
                   mut progress: Progress) -> Result<(Vec<u8>, usize, usize), String> {
         hdr::check(&export.format)?;
-        self.dev.check_hdr()?;
         let mut part = |from: f32, to: f32, f: f32, code: &str| {
             if let Some(cb) = progress.as_mut() {
                 cb(from + (to - from) * f, code);
@@ -257,7 +255,7 @@ impl Photo {
         });
         let image = {
             let mut cb = |f: f32, code: &str| part(half, 0.84, f, code);
-            self.dev.render_hdr(edit, export.long_edge, true, Some(&mut cb))?
+            self.dev.render_hdr(edit, export.long_edge, true, Some(&mut cb))
         };
         let (w, h) = (image.w, image.h);
         part(0.85, 1.0, 0.0, "encoding");

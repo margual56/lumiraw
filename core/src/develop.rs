@@ -354,19 +354,11 @@ impl Development {
         (finish(rgb, settings, window, Range::Sdr, &mut report), report)
     }
 
-    /// Whether the picture can be developed for an HDR screen. A merged
-    /// bracket is not yet: its development is held under white on purpose
-    /// (`grade::Vouched`).
-    pub fn can_hdr(&self) -> bool {
-        self.profile.bracket_stops <= 0.0
-    }
-
     /// Develop the picture for an HDR screen (`kit::Range::Hdr`): what `render`
     /// develops, up to about white, and past it the light `render` has to
-    /// squeeze under it. Refused when it cannot be (`can_hdr`).
+    /// squeeze under it.
     pub fn render_hdr(&mut self, settings: &Settings, long_edge: Option<usize>, crop: bool,
-                      progress: Option<&mut dyn FnMut(f32, &str)>) -> Result<Image, String> {
-        self.check_hdr()?;
+                      progress: Option<&mut dyn FnMut(f32, &str)>) -> Image {
         if long_edge.is_none() {
             self.release_region();
         }
@@ -380,14 +372,7 @@ impl Development {
         let (rgb, ..) = self.grade_frame(settings, long_edge, crop, Range::Hdr, Some(decided),
                                          &masks, progress, &mut report);
         let window = Window::whole(&rgb);
-        Ok(finish(rgb, settings, window, Range::Hdr, &mut report))
-    }
-
-    /// `can_hdr`, as an error.
-    pub fn check_hdr(&self) -> Result<(), String> {
-        if self.can_hdr() { Ok(()) } else {
-            Err("this picture cannot be developed for HDR".into())
-        }
+        finish(rgb, settings, window, Range::Hdr, &mut report)
     }
 
     /// Everything before `finish`: the frame corrected, framed and graded, with

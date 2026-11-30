@@ -115,10 +115,11 @@ export const app = $state({
   looks: [],                 // the named grades, read out of the wasm once
   curve: null,               // { rgb, r, g, b } baked tables, for the plot
   lut: null,                 // the loaded .cube, if any: { size, title, id, bytes, name }
-  // Colour out. `space` is what the download is written in (srgb, hdr or cmyk); the printer's
+  // Colour out. `space` is what the download is written in (srgb, hdr or cmyk),
+  // `mergeSpace` what a merged bracket is; the printer's
   // profile (`profile`, as the module describes it, Coated FOGRA39 until one
   // is loaded) is what CMYK is written through and what `proof` previews.
-  colour: { space: 'srgb', intent: 'perceptual', proof: false, profile: null },
+  colour: { space: 'srgb', mergeSpace: 'hdr', intent: 'perceptual', proof: false, profile: null },
 
   // What is happening right now, for the progress bar.
   busy: false,
@@ -203,12 +204,15 @@ export const viewKeyOf = (settings) => keyOf(settings) + proofTag;
 // it was made; an RGB printer's profile only means it cannot be CMYK now.
 const cmykOk = $derived(!app.colour.profile || app.colour.profile.kind === 'cmyk');
 export const canCmyk = () => cmykOk;
-// A merged bracket cannot be developed for HDR yet, and the module says so.
-const hdrOk = $derived(!!app.info?.can_hdr);
-export const canHdr = () => hdrOk;
+// A merged bracket is shot for its range, so it is written in HDR unless the
+// photographer says otherwise; that choice is kept apart from the one for
+// single photographs.
+const spaceFor = $derived(app.info?.merge ? 'mergeSpace' : 'space');
+export const setSpace = (space) => { app.colour[spaceFor] = space; };
 const space = $derived.by(() => {
-  if (cmykOk && app.colour.space === 'cmyk') return `cmyk:${app.colour.intent}`;
-  return hdrOk && app.colour.space === 'hdr' ? 'hdr' : 'srgb';
+  const chosen = app.colour[spaceFor];
+  if (cmykOk && chosen === 'cmyk') return `cmyk:${app.colour.intent}`;
+  return chosen === 'hdr' ? 'hdr' : 'srgb';
 });
 export const exportSpace = () => space;
 export const exportsHdr = () => space === 'hdr';

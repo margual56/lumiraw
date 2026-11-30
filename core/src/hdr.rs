@@ -84,6 +84,16 @@ fn gain_map(mut hdr: Image, base: &[u8]) -> (Vec<u8>, Gain) {
 const XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const ISO_GAIN_MAP: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
 
+/// The least a gain map is written at, whatever its base is. An error in the
+/// map is multiplied into the picture where one in the base is only added: at
+/// 95 the highlights of real frames come back up to a fifth closer than at the
+/// base's 92, for an eighth more bytes; past it the bytes grow faster.
+const MAP_QUALITY: u8 = 95;
+
+fn map_quality(base: u8) -> u8 {
+    base.max(MAP_QUALITY)
+}
+
 /// A JPEG any reader shows as the ordinary picture, with a gain map after it
 /// that takes it to the HDR one: Ultra HDR v1, with the same map described
 /// again as ISO 21496-1 has it, which is what Apple's readers look for.
@@ -93,16 +103,16 @@ fn gain_map_jpeg(hdr: Image, base: &[u8], quality: u8, meta: &[Entry], modified:
     if base.len() != w * h * 3 {
         return Err("the ordinary picture is another size".into());
     }
-    let jpeg = |rgb: &[u8], segments: &[output::Segment], profile| {
+    let jpeg = |rgb: &[u8], quality, segments: &[output::Segment], profile| {
         output::write_jpeg(rgb, (w, h), jpeg_encoder::ColorType::Rgb, quality, false, segments,
                            profile)
     };
     let (map, gain) = gain_map(hdr, base);
-    let map = jpeg(&map, &[
+    let map = jpeg(&map, map_quality(quality), &[
         (1, [XMP, gain_xmp(gain).as_bytes()].concat()),
         (2, [ISO_GAIN_MAP, &iso_gain(gain)].concat()),
     ], None)?;
-    let mut out = jpeg(base, &[
+    let mut out = jpeg(base, quality, &[
         output::exif_segment(&output::exif_block(w, h, meta, modified)),
         (1, [XMP, container_xmp(map.len()).as_bytes()].concat()),
         // In the base picture, the version alone: a map follows.
@@ -231,6 +241,13 @@ mod tests {
             for c in 0..3 {
                 assert!((got[c] - want[c]).abs() < 0.01 + 0.01 * want[c], "{got:?} for {want:?}");
             }
+        }
+    }
+
+    #[test]
+    fn the_map_is_never_rougher_than_the_base() {
+        for q in [1, 60, 92, 98, 100] {
+            assert!(map_quality(q) >= q && map_quality(q) >= MAP_QUALITY, "{q}");
         }
     }
 

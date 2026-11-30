@@ -1943,7 +1943,7 @@ mod tests {
         let (preview, _) = dev.render(&settings, Some(128), true, None);
         assert_eq!((preview.w, preview.h), (darkest.w, darkest.h));
         check(&preview, 0, 0);
-        let piece = dev.render_region(&settings, (0.6, 0.5), (48, 40), None);
+        let piece = dev.render_region(&settings, (0.6, 0.5), (48, 40), kit::Range::Sdr, None);
         check(&piece.image, piece.x, piece.y);
     }
 

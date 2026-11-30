@@ -141,7 +141,7 @@ export const app = $state({
   output: { key: null, image: '' },     // download step, fully graded
   // The piece of the picture the 100 % view is showing, at full resolution,
   // while that view is open.
-  full: { key: null, bitmap: null, x: 0, y: 0, width: 0, height: 0, fullWidth: 0, fullHeight: 0 },
+  full: { key: null, bitmap: null, image: '', x: 0, y: 0, width: 0, height: 0, fullWidth: 0, fullHeight: 0 },
 
   // Every raw dropped together, for the filmstrip.
   roll: [],
@@ -257,6 +257,6 @@ export function resetForNewPhoto() {
   app.ungraded = { key: null, image: '' };
   app.output = { key: null, image: '' };
   app.full.bitmap?.close();
-  app.full = { key: null, bitmap: null, x: 0, y: 0, width: 0, height: 0,
+  app.full = { key: null, bitmap: null, image: '', x: 0, y: 0, width: 0, height: 0,
                fullWidth: 0, fullHeight: 0 };
 }

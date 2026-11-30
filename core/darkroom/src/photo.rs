@@ -4,6 +4,7 @@ use crate::{Edit, Image, Progress, Report};
 use lumiraw_core::develop::Development;
 use lumiraw_core::geometry::Rect;
 use lumiraw_core::{hdr, output};
+use kit::Range;
 use serde_json::Value;
 
 /// How big a development should be.
@@ -162,7 +163,16 @@ impl Photo {
     /// A piece of the picture at full size, for looking at 100 %.
     pub fn develop_region(&mut self, edit: &Edit, centre: (f32, f32), size: (usize, usize),
                           progress: Progress) -> crate::Region {
-        self.dev.render_region(edit, centre, size, progress)
+        self.dev.render_region(edit, centre, size, Range::Sdr, progress)
+    }
+
+    /// The same for an HDR screen: the piece, and it as a JPEG with a gain map.
+    pub fn develop_region_hdr(&mut self, edit: &Edit, centre: (f32, f32), size: (usize, usize),
+                              progress: Progress) -> Result<(crate::Region, Vec<u8>), String> {
+        let region = self.dev.render_region(edit, centre, size, Range::Sdr, progress);
+        let wide = self.dev.render_region(edit, centre, size, Range::Hdr, None).image;
+        let bytes = hdr::save(wide, Some(&hdr::base8(region.image.clone())), "jpeg", 95, &[], None)?;
+        Ok((region, bytes))
     }
 
     /// Let go of the full-size frame `develop_region` keeps between calls.

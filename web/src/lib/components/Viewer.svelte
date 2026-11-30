@@ -326,7 +326,7 @@
   {#if app.colour.proof && src && !zoomed}
     <span class="tag proof-tag">{t('colour.proofTag', { name: app.colour.profile?.name ?? '' })}</span>
   {/if}
-  {#if comparable && !zoomed && !(holding && before)}
+  {#if comparable && !(holding && before)}
     <HdrTag />
   {/if}
   {#if children && placement.width && !zoomed}

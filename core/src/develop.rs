@@ -567,12 +567,13 @@ impl Development {
 
     /// A piece of the framed picture at full size, as it would be in an export.
     pub fn render_region(&mut self, settings: &Settings, centre: (f32, f32), want: (usize, usize),
-                         mut progress: Option<&mut dyn FnMut(f32, &str)>) -> Region {
+                         range: Range, mut progress: Option<&mut dyn FnMut(f32, &str)>) -> Region {
         let key = corrected_key(settings, None, true);
         let fresh = !matches!(&self.full_frame, Some((k, spots, _, _)) if *k == key && *spots == settings.spots);
         if fresh {
             self.full_frame = None;
             let (mut full, _, _, marks) = self.corrected(settings, None, true, &mut progress);
+            let marks = marks.or_else(|| self.clip_marks(settings, None, true, &full));
             crate::local::heal(&mut full, &settings.spots, None);
             self.full_frame = Some((key, settings.spots.clone(), full, marks));
         }
@@ -602,10 +603,11 @@ impl Development {
             decided: Some(decided),
             progress: graded_progress.as_mut().map(|f| &mut **f as &mut dyn FnMut(f32, &str)),
             vouched: piece_marks,
+            range,
             ..self.process_args(settings, &masks, window)
         };
         let (rgb, _) = grade::process(piece, &healed, args, &mut report);
-        let rgb = finish(rgb, settings, window, Range::Sdr, &mut report);
+        let rgb = finish(rgb, settings, window, range, &mut report);
         Region { image: rgb.crop(x - x0, y - y0, w, h), x, y, full_w: fw, full_h: fh }
     }
 }
@@ -1082,6 +1084,18 @@ mod tests {
         assert!((ratio - 1.0).abs() < 0.1, "{ratio}");
     }
 
+    /// The 100 % view of an HDR picture is a piece of the HDR export.
+    #[test]
+    fn an_hdr_piece_is_a_piece_of_the_hdr_picture() {
+        let s = Settings::default();
+        let mut dev = development();
+        let whole = dev.render_region(&s, (0.5, 0.5), (10_000, 10_000), Range::Hdr, None).image;
+        let full = dev.render_hdr(&s, None, true, None);
+        for (a, b) in whole.d.iter().zip(&full.d) {
+            assert!((a - b).abs() < 0.02, "{a} against {b}");
+        }
+    }
+
     /// The same of the HDR preview, which is kept on its own.
     #[test]
     fn a_kept_hdr_preview_gives_the_same_picture() {
@@ -1139,9 +1153,9 @@ mod tests {
         let s = Settings::from_json(&json!({"clarity": 0.6, "denoise": 0.5, "vignette": 0.7, "dehaze": 0.6,
             "grain": 0.5, "filters": [{"kind": "linear", "a": [0.5, 0.0], "b": [0.5, 0.7],
             "exposure": -0.8}]}));
-        let whole = dev.render_region(&s, (0.5, 0.5), (10_000, 10_000), None);
+        let whole = dev.render_region(&s, (0.5, 0.5), (10_000, 10_000), Range::Sdr, None);
         assert_eq!((whole.image.w, whole.image.h, whole.x, whole.y), (640, 420, 0, 0));
-        let piece = dev.render_region(&s, (0.7, 0.3), (160, 120), None);
+        let piece = dev.render_region(&s, (0.7, 0.3), (160, 120), Range::Sdr, None);
         assert_eq!((piece.full_w, piece.full_h), (640, 420));
         let mut worst = 0f32;
         for y in 0..piece.image.h {

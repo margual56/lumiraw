@@ -1100,8 +1100,10 @@ impl Vouched {
 
     /// The weights of a piece of the frame, as `Image::crop` cuts it.
     pub fn crop(&self, x: usize, y: usize, w: usize, h: usize) -> Vouched {
-        let rows = |v: &[u8]| (y..y + h).flat_map(|r| v[r * self.w + x..][..w].iter().copied())
-            .collect();
+        // A single raw's has only its clipping.
+        let rows = |v: &[u8]| if v.is_empty() { Vec::new() } else {
+            (y..y + h).flat_map(|r| v[r * self.w + x..][..w].iter().copied()).collect()
+        };
         Vouched { w, held: rows(&self.held), seen: rows(&self.seen), clip: rows(&self.clip) }
     }
 

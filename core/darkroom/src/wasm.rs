@@ -358,6 +358,29 @@ pub extern "C" fn ar_render_region(settings_ptr: *const u8, settings_len: usize,
     }
 }
 
+/// The same for an HDR screen: a gain map JPEG, in the bytes buffer.
+#[no_mangle]
+pub extern "C" fn ar_render_region_hdr(settings_ptr: *const u8, settings_len: usize, cx: f32,
+                                       cy: f32, w: i32, h: i32) -> i32 {
+    let edit = edit_at(settings_ptr, settings_len);
+    let out = with_photo(|photo| {
+        let mut cb = |f: f32, code: &str| progress(f, code);
+        photo.develop_region_hdr(&edit, (cx, cy), (w.max(1) as usize, h.max(1) as usize),
+                                 Some(&mut cb))
+    });
+    match out {
+        Some(Ok((r, bytes))) => {
+            set_json(json!({"x": r.x, "y": r.y, "width": r.image.w, "height": r.image.h,
+                            "full_width": r.full_w, "full_height": r.full_h,
+                            "mime": "image/jpeg"}));
+            BYTES.with(|b| *b.borrow_mut() = bytes);
+            0
+        }
+        Some(Err(why)) => set_error(&why, "encode"),
+        None => set_error("no image open", "no_session"),
+    }
+}
+
 /// The 100 % view has closed: let go of the full-size frame it was using.
 #[no_mangle]
 pub extern "C" fn ar_release_region() {

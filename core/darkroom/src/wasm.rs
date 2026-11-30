@@ -350,8 +350,7 @@ pub extern "C" fn ar_render_region(settings_ptr: *const u8, settings_len: usize,
             if let Err(why) = proof(&PIXELS, proof_at(proof_ptr, proof_len)) {
                 return set_error(&why, "bad_profile");
             }
-            set_json(json!({"x": r.x, "y": r.y, "width": r.image.w, "height": r.image.h,
-                            "full_width": r.full_w, "full_height": r.full_h}));
+            set_json(r.place());
             0
         }
         None => set_error("no image open", "no_session"),
@@ -369,10 +368,8 @@ pub extern "C" fn ar_render_region_hdr(settings_ptr: *const u8, settings_len: us
                                  Some(&mut cb))
     });
     match out {
-        Some(Ok((r, bytes))) => {
-            set_json(json!({"x": r.x, "y": r.y, "width": r.image.w, "height": r.image.h,
-                            "full_width": r.full_w, "full_height": r.full_h,
-                            "mime": "image/jpeg"}));
+        Some(Ok((place, bytes))) => {
+            set_json(place);
             BYTES.with(|b| *b.borrow_mut() = bytes);
             0
         }

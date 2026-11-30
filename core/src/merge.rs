@@ -769,16 +769,14 @@ fn covered(warps: &[Warp], w: usize, h: usize) -> Option<crate::geometry::Rect> 
     loop {
         let ys = || (t..b).step_by(step_y).chain([b - 1]);
         let xs = || (l..r).step_by(step_x).chain([r - 1]);
-        let sides = [ys().all(|y| seen(l, y)), xs().all(|x| seen(x, t)),
-                     ys().all(|y| seen(r - 1, y)), xs().all(|x| seen(x, b - 1))];
-        if sides == [true; 4] {
-            break;
-        }
         // The worst side first: a corner is missing from two, and one may do.
         let missing = [ys().filter(|y| !seen(l, *y)).count() * w,
                        xs().filter(|x| !seen(*x, t)).count() * h,
                        ys().filter(|y| !seen(r - 1, *y)).count() * w,
                        xs().filter(|x| !seen(*x, b - 1)).count() * h];
+        if missing == [0; 4] {
+            break;
+        }
         match (0..4).max_by_key(|k| missing[*k]).unwrap_or(0) {
             0 => l += 1 + w / 3000,
             1 => t += 1 + h / 3000,

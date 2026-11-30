@@ -67,7 +67,7 @@ fn main() {
         Some(f) => {
             let hdr = dev.render_hdr(&settings, long_edge, true, None);
             println!("hdr {:.2}s", t2.elapsed().as_secs_f32());
-            let base = lumiraw_core::hdr::base8(img);
+            let base = lumiraw_core::hdr::base8(&img);
             lumiraw_core::hdr::save(hdr, Some(&base), f.id, 92, &dev.exif, None).expect("encode")
         }
         None => output::save(&img, "png8", 92, &dev.exif, None).expect("encode"),

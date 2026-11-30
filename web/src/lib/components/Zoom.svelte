@@ -1,7 +1,7 @@
 <script>
   /** The picture at 100 %: one pixel of the file to one pixel of the screen. */
   import { untrack } from 'svelte';
-  import { app, shownKey, previewsHdr, proofParam } from '$lib/state.svelte.js';
+  import { app, dropPiece, shownKey, previewsHdr, proofParam } from '$lib/state.svelte.js';
   import * as api from '$lib/api.js';
   import { t } from '$lib/i18n.svelte.js';
   import { errorText } from '$lib/format.js';
@@ -81,15 +81,14 @@
     loading = true;
     error = '';
     try {
-      const hdr = previewsHdr();
-      const out = await (hdr ? api.renderRegionHdr : api.renderRegion)({
+      const out = await (previewsHdr() ? api.renderRegionHdr : api.renderRegion)({
         settings: $state.snapshot(app.settings),
         centre: [...centre],
         width: Math.min(Math.round(cw * SLACK), MOST),
         height: Math.min(Math.round(ch * SLACK), MOST),
         proof: proofParam(),
       });
-      app.full.bitmap?.close();
+      dropPiece();
       app.full = { key, bitmap: out.bitmap ?? null, image: out.image ?? '', x: out.x, y: out.y, width: out.width,
                    height: out.height, fullWidth: out.full_width, fullHeight: out.full_height };
     } catch (err) {
@@ -120,15 +119,13 @@
 
   // Closing lets the module drop the full-size frame it keeps for this.
   $effect(() => () => {
-    app.full.bitmap?.close();
-    app.full = { key: null, bitmap: null, image: '', x: 0, y: 0, width: 0, height: 0,
-                 fullWidth: 0, fullHeight: 0 };
+    dropPiece();
     api.releaseRegion().catch(() => {});
   });
 
   /** Where the HDR piece goes over the canvas, in CSS pixels. */
   const place = $derived.by(() => {
-    centre; size; have;
+    size;
     const v = view();
     if (!v || !piece.image) return null;
     const [cw, ch] = viewSize();
@@ -173,7 +170,7 @@
   }
 
   $effect(() => {
-    centre; size; have; piece.bitmap; preview;
+    centre; size; piece.bitmap; preview;
     draw();
   });
 
@@ -211,7 +208,7 @@
           onpointerdown={down} onpointermove={move}
           onpointerup={() => (drag = null)} onpointercancel={() => (drag = null)}
           ondblclick={() => onclose?.()}></canvas>
-  {#if piece.image && place}
+  {#if place}
     <img src={piece.image} alt="" draggable="false" style:left={`${place[0]}px`}
          style:top={`${place[1]}px`} style:width={`${place[2]}px`} style:height={`${place[3]}px`} />
   {/if}

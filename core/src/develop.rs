@@ -110,6 +110,14 @@ pub struct Region {
     pub full_h: usize,
 }
 
+impl Region {
+    /// Where the piece is, as the interface takes it.
+    pub fn place(&self) -> Value {
+        json!({"x": self.x, "y": self.y, "width": self.image.w, "height": self.image.h,
+               "full_width": self.full_w, "full_height": self.full_h})
+    }
+}
+
 /// How far past the edges of a region it is developed, then cut back, for a
 /// frame `long` pixels on its long edge.
 fn region_margin(long: usize) -> usize {
@@ -327,8 +335,12 @@ impl Development {
     /// through the lens and the framing as `corrected` puts `src`, at no more
     /// than half the size, which is plenty for a mask and a quarter of the work.
     /// None where nothing clipped.
-    fn clip_marks(&self, s: &Settings, long_edge: Option<usize>, crop: bool, src: &Image)
-                  -> Option<grade::Vouched> {
+    fn clip_marks(&self, range: Range, s: &Settings, long_edge: Option<usize>, crop: bool,
+                  src: &Image) -> Option<grade::Vouched> {
+        // Only an HDR picture has a use for them.
+        if range != Range::Hdr {
+            return None;
+        }
         let (fw, fh) = (self.linear.w, self.linear.h);
         if !self.saturation.iter().any(|v| *v as f32 / 255.0 > grade::CLIPPED_FROM) {
             return None;
@@ -450,9 +462,7 @@ impl Development {
         // `corrected` and geometry::stats_view.
         let (src, lens_info, stats_rect, marks) =
             self.corrected(settings, long_edge, crop, &mut progress);
-        let marks = marks.or_else(|| {
-            if range == Range::Hdr { self.clip_marks(settings, long_edge, crop, &src) } else { None }
-        });
+        let marks = marks.or_else(|| self.clip_marks(range, settings, long_edge, crop, &src));
         self.report_lens(settings, &lens_info, report);
 
         // Of the whole frame, not of what the framing kept of it.
@@ -573,11 +583,11 @@ impl Development {
         if fresh {
             self.full_frame = None;
             let (mut full, _, _, marks) = self.corrected(settings, None, true, &mut progress);
-            let marks = marks.or_else(|| self.clip_marks(settings, None, true, &full));
             crate::local::heal(&mut full, &settings.spots, None);
             self.full_frame = Some((key, settings.spots.clone(), full, marks));
         }
         let (key, spots, full, marks) = self.full_frame.take().expect("made above");
+        let marks = marks.or_else(|| self.clip_marks(range, settings, None, true, &full));
         // Healed above, on the whole frame.
         let healed = Settings { spots: Vec::new(), ..settings.clone() };
         let decided = self.decide(settings);
@@ -719,10 +729,6 @@ fn finish(mut rgb: Image, settings: &Settings, window: Window, range: Range, rep
     rgb
 }
 
-/// How much a camera brightens what its sensor recorded in its own pictures, in
-/// stops; measured on two Sony bodies, which agree.
-const CAMERA_EV: f32 = 2.0;
-
 impl Development {
     /// The same frame with every automatic correction switched off.
     pub fn baseline(&mut self, settings: &Settings, long_edge: Option<usize>) -> Image {
@@ -745,7 +751,7 @@ impl Development {
         // recorded, and a merge, which is kept in its darkest frame's light, in
         // its reference frame's.
         if !flat.on("exposure") {
-            flat.exposure_bias += CAMERA_EV + self.profile.kept_above_stops;
+            flat.exposure_bias += crate::analyze::METERED_EV + self.profile.kept_above_stops;
         }
         let lut = crate::lut::generation();
         if let Some((s, edge, g, img)) = &self.baseline {

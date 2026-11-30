@@ -337,7 +337,7 @@ async function regionHdr({ settings, centre, width, height }) {
     wasm.ar_render_region_hdr(sp, sl, centre[0], centre[1], width, height));
   const info = readJson();
   if (rc !== 0) fail(info);
-  return { ...info, image: new Blob([encodedBytes()], { type: info.mime }) };
+  return { ...info, image: new Blob([encodedBytes()], { type: 'image/jpeg' }) };
 }
 
 /** The 100 % view has closed; the module lets go of the full-size frame. */

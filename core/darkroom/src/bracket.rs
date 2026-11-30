@@ -117,7 +117,7 @@ pub fn notes_json(notes: &MergeNotes) -> Value {
         // What the deghosting was set to, so the interface can say so when
         // it was the merge rather than the photographer that chose it.
         "deghost_used": (notes.deghost_used * 100.0).round() / 100.0,
-        "covered": notes.covered.map(|r| [r.0, r.1, r.2, r.3]),
+        "covered": notes.covered,
         "uncovered": (notes.uncovered * 10000.0).round() / 10000.0,
         // What the photographer asked for, against what the frames turned
         // out to be. These differ when the camera ran out of shutter.

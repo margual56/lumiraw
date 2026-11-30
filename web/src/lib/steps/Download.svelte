@@ -31,7 +31,8 @@
   const cmyk = $derived(exportsCmyk());
   const hdr = $derived(exportsHdr());
   const formats = $derived((app.info?.formats ?? [])
-    .filter((f) => (f.id !== 'webp' || (webp && !exportsP3())) && (!cmyk || f.cmyk) && (!hdr || f.hdr)));
+    .filter((f) => (f.id !== 'webp' || webp) && (!exportsP3() || f.p3)
+      && (!cmyk || f.cmyk) && (!hdr || f.hdr)));
   // Whether this screen shows what HDR adds: it changes with the window's screen.
   const screen = new MediaQuery('(dynamic-range: high)');
   const chosen = $derived(formats.some((f) => f.id === format) ? format : formats[0]?.id);

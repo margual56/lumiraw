@@ -168,11 +168,14 @@ impl Photo {
 
     /// The same for an HDR screen: the piece, and it as a JPEG with a gain map.
     pub fn develop_region_hdr(&mut self, edit: &Edit, centre: (f32, f32), size: (usize, usize),
-                              progress: Progress) -> Result<(crate::Region, Vec<u8>), String> {
+                              progress: Progress) -> Result<(Value, Vec<u8>), String> {
         let region = self.dev.render_region(edit, centre, size, Range::Sdr, progress);
+        let place = region.place();
+        // Kept in 8 bits while the other is developed, as in an export.
+        let base = hdr::base8(&region.image);
+        drop(region);
         let wide = self.dev.render_region(edit, centre, size, Range::Hdr, None).image;
-        let bytes = hdr::save(wide, Some(&hdr::base8(region.image.clone())), "jpeg", 95, &[], None)?;
-        Ok((region, bytes))
+        Ok((place, hdr::save(wide, Some(&base), "jpeg", 95, &[], None)?))
     }
 
     /// Let go of the full-size frame `develop_region` keeps between calls.
@@ -205,10 +208,7 @@ impl Photo {
         // Refused before the development, not after it.
         match export.space {
             ColourSpace::Srgb => {}
-            ColourSpace::P3 if export.format == "webp" => {
-                return Err("WebP is written in sRGB".into());
-            }
-            ColourSpace::P3 => {}
+            ColourSpace::P3 => output::check_space(&export.format, output::Space::P3)?,
             ColourSpace::Cmyk(intent) => crate::colour::with_profile(|p| {
                 output::check_space(&export.format, output::Space::Cmyk(p, intent))
             })?,
@@ -243,18 +243,16 @@ impl Photo {
             Encoded::Canvas { image, exif }
         } else {
             let (fmt, quality) = (&export.format, export.quality.clamp(1, 100));
+            let save = |space: output::Space| {
+                output::save_in(&image, fmt, quality, meta, modified, space)
+            };
             let bytes = match export.space {
                 ColourSpace::Hdr => unreachable!("returned above"),
-                ColourSpace::Srgb => {
-                    output::save_in(&image, fmt, quality, meta, modified, output::Space::Srgb)?
+                ColourSpace::Srgb => save(output::Space::Srgb)?,
+                ColourSpace::P3 => save(output::Space::P3)?,
+                ColourSpace::Cmyk(intent) => {
+                    crate::colour::with_profile(|p| save(output::Space::Cmyk(p, intent)))?
                 }
-                ColourSpace::P3 => {
-                    output::save_in(&image, fmt, quality, meta, modified, output::Space::P3)?
-                }
-                ColourSpace::Cmyk(intent) => crate::colour::with_profile(|profile| {
-                    let space = output::Space::Cmyk(profile, intent);
-                    output::save_in(&image, fmt, quality, meta, modified, space)
-                })?,
             };
             file(&export.format, bytes)
         };
@@ -282,7 +280,7 @@ impl Photo {
         let (base, report) = jpeg.then(|| {
             let mut cb = |f: f32, code: &str| part(0.0, half, f, code);
             let (image, report) = self.dev.render(edit, export.long_edge, true, Some(&mut cb));
-            (hdr::base8(image), report)
+            (hdr::base8(&image), report)
         }).unzip();
         let image = {
             let mut cb = |f: f32, code: &str| part(half, 0.84, f, code);

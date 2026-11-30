@@ -124,8 +124,12 @@ export const exportOnce = (body, onprogress) => call('export', body, { onprogres
 /** A piece of the picture at full size, around `centre` (fractions of the
  *  framed picture), at most `width` by `height`, for the 100 % view. */
 export const renderRegion = (body) => call('region', body);
-/** The same for an HDR screen, as a picture's URL rather than a bitmap. */
-export const renderRegionHdr = rendered('regionHdr');
+/** The same for an HDR screen, as a picture's URL rather than a bitmap: the
+ *  caller's to revoke. */
+export async function renderRegionHdr(body) {
+  const out = await call('regionHdr', body);
+  return { ...out, image: URL.createObjectURL(out.image) };
+}
 export const releaseRegion = () => call('releaseRegion');
 
 export async function compare(body) {

@@ -656,7 +656,7 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
     // What the sensor's own noise looks like in this frame, which is what the
     // deghosting threshold is denominated in.
     let k = shot_noise_constant(&frames[reference].linear);
-    let set_aside = aside.iter().filter(|a| **a).count() as f32 / aside.len().max(1) as f32;
+    let moved = Moved { half_w: (w / 2).max(1), half_h: (h / 2).max(1), aside };
     let sigmas = match options.deghost {
         // The control, mapped onto the thing it was always trying to say.
         Some(amount) if amount <= 0.0 => None,
@@ -667,9 +667,8 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
         // Or measure it. Count what disagrees by more than noise can account
         // for, and let that decide whether there is anything to remove.
         None => {
-            // What the frames' agreement has set aside already moved too.
-            let moving = probe_movement(&out, frames, &scale, &notes.shifts, reference, k)
-                .max(set_aside);
+            let moving = moved.measure(&mut out, frames, &scale, &notes.shifts, reference,
+                                       k, GHOST_PROBE_SIGMAS, false);
             // Carried as a percentage, because that is the unit the sentence
             // written about it reads in, the way the other findings carry
             // stops.
@@ -689,8 +688,10 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
     if let Some(sigmas) = sigmas {
         notes.deghost_used = ((GHOST_LOOSE_SIGMAS - sigmas)
             / (GHOST_LOOSE_SIGMAS - GHOST_TIGHT_SIGMAS)).clamp(0.0, 1.0);
-        notes.ghosted = deghost(&mut out, frames, &scale, &notes.shifts, reference, k, sigmas)
-            .max(set_aside);
+        notes.ghosted = moved.measure(&mut out, frames, &scale, &notes.shifts, reference,
+                                      k, sigmas, true);
+    } else {
+        notes.ghosted = moved.set_aside();
     }
 
     // Handed on in the darkest frame's light, so that 1 is its ceiling, as in
@@ -823,38 +824,42 @@ fn disagreement(mine: [f32; 3], theirs: [f32; 3]) -> f32 {
     (a / b).log2().abs()
 }
 
-/// What share of the arbitrable frame disagrees by more than noise explains,
-/// without changing anything.
-fn probe_movement(out: &Image, frames: &[Frame], scale: &[f32], shifts: &[(i32, i32)],
-                  reference: usize, k: f32) -> f32 {
-    let mut moved = 0usize;
-    let mut looked = 0usize;
-    visit(frames, shifts, reference, scale, out.w, out.h, |dst, level, mine| {
-        looked += 1;
-        let theirs = [out.d[dst], out.d[dst + 1], out.d[dst + 2]];
-        if disagreement(mine, theirs) > ghost_tolerance(level, k, GHOST_PROBE_SIGMAS) {
-            moved += 1;
-        }
-    });
-    if looked == 0 { 0.0 } else { moved as f32 / looked as f32 }
+/// Where something moved: what the frames' agreement set aside, at half size.
+struct Moved {
+    half_w: usize,
+    half_h: usize,
+    aside: Vec<bool>,
 }
 
-/// Replace pixels where the frames disagree about the scene with the reference
-/// frame's own reading.
-fn deghost(out: &mut Image, frames: &[Frame], scale: &[f32], shifts: &[(i32, i32)],
-           reference: usize, k: f32, sigmas: f32) -> f32 {
-    let (w, h) = (out.w, out.h);
-    let mut moved = 0usize;
-    visit(frames, shifts, reference, scale, w, h, |dst, level, mine| {
-        let theirs = [out.d[dst], out.d[dst + 1], out.d[dst + 2]];
-        if disagreement(mine, theirs) > ghost_tolerance(level, k, sigmas) {
-            moved += 1;
-            for c in 0..3 {
-                out.d[dst + c] = mine[c];
+impl Moved {
+    fn at(&self, x: usize, y: usize) -> bool {
+        let i = (y / 2).min(self.half_h - 1) * self.half_w + (x / 2).min(self.half_w - 1);
+        self.aside.get(i).copied().unwrap_or(false)
+    }
+
+    /// The share of the frame that is.
+    fn set_aside(&self) -> f32 {
+        self.aside.iter().filter(|a| **a).count() as f32 / self.aside.len().max(1) as f32
+    }
+
+    /// That share, with the pixels of the merge further from the reference's own
+    /// reading than noise explains, by `sigmas`; given that reading if `replace`.
+    #[allow(clippy::too_many_arguments)]
+    fn measure(&self, out: &mut Image, frames: &[Frame], scale: &[f32], shifts: &[(i32, i32)],
+               reference: usize, k: f32, sigmas: f32, replace: bool) -> f32 {
+        let (w, h) = (out.w, out.h);
+        let mut more = 0usize;
+        visit(frames, shifts, reference, scale, w, h, |dst, level, mine| {
+            let theirs = [out.d[dst], out.d[dst + 1], out.d[dst + 2]];
+            if disagreement(mine, theirs) > ghost_tolerance(level, k, sigmas) {
+                more += usize::from(!self.at(dst / 3 % w, dst / 3 / w));
+                if replace {
+                    out.d[dst..dst + 3].copy_from_slice(&mine);
+                }
             }
-        }
-    });
-    moved as f32 / (w * h) as f32
+        });
+        self.set_aside() + more as f32 / (w * h) as f32
+    }
 }
 
 

@@ -116,7 +116,7 @@ pub fn preset_by_name(name: &str) -> Preset {
 
 /// Every automatic correction the user is allowed to switch off, in the order
 /// the pipeline applies them.
-pub const TOGGLES: [(&str, &str, &str, &str); 14] = [
+pub const TOGGLES: [(&str, &str, &str, &str); 15] = [
     ("lens_vignetting", "Vignetting", "Lens", "vignetting"),
     ("lens_distortion", "Distortion", "Lens", "distortion"),
     ("lens_tca", "Chromatic aberration", "Lens", "chromatic aberration"),
@@ -127,6 +127,7 @@ pub const TOGGLES: [(&str, &str, &str, &str); 14] = [
     ("levels", "Black & white point", "Tone", "levels"),
     ("contrast", "Contrast", "Tone", "contrast"),
     ("vibrance", "Vibrance", "Colour", "vibrance"),
+    ("defringe", "Purple fringes", "Detail", "fringes"),
     ("denoise_chroma", "Colour noise", "Detail", "colour noise"),
     ("denoise_luma", "Luminance noise", "Detail", "luminance noise"),
     ("refocus", "Focus recovery", "Detail", "focus recovery"),
@@ -1435,6 +1436,47 @@ fn denoise_skipped(on: bool, measured: f32) -> &'static str {
     if !on { "switched_off" } else if measured > 0.01 { "turned_down" } else { "clean_enough" }
 }
 
+/// The hue of purple fringes, 310° in Oklab, as its cosine and sine, and how near
+/// it a colour is one of them, from 45° to 20°, as cosines.
+const PURPLE_HUE: (f32, f32) = (0.642_788, -0.766_044);
+const PURPLE_REACH: (f32, f32) = (0.707_107, 0.939_693);
+/// How far around a fringe is looked, a pixel for this many across.
+const FRINGE_ACROSS: usize = 350;
+/// How much lighter it is around the dark side of an edge, from where a fringe is
+/// believed and to where it is in full.
+const FRINGE_EDGE: (f32, f32) = (0.03, 0.10);
+
+/// Take the purple out of fringes: thin, on the dark side of a bright edge, and
+/// far more purple than what is around them, which a purple thing is not. How
+/// much of the frame it took it from.
+fn defringe(lightness: &Plane, a: &mut Plane, b: &mut Plane, long_edge: usize) -> f32 {
+    let mut purple = Plane::new(a.w, a.h);
+    for (i, p) in purple.d.iter_mut().enumerate() {
+        let near = a.d[i] * PURPLE_HUE.0 + b.d[i] * PURPLE_HUE.1;
+        if near > 0.02 {
+            let chroma = a.d[i].hypot(b.d[i]);
+            *p = chroma * kit::smoothstep(PURPLE_REACH.0, PURPLE_REACH.1, near / chroma);
+        }
+    }
+    let radius = (long_edge / FRINGE_ACROSS).max(2);
+    let around = kit::box_blur(&purple, radius);
+    let light = kit::box_blur(lightness, radius);
+    let mut taken = 0usize;
+    for i in 0..purple.d.len() {
+        // At the edge of a purple thing half of what is around is it.
+        let excess = purple.d[i] - 2.0 * around.d[i];
+        if excess <= 0.02 {
+            continue;
+        }
+        let edge = kit::smoothstep(FRINGE_EDGE.0, FRINGE_EDGE.1, light.d[i] - lightness.d[i]);
+        let keep = 1.0 - edge * (excess / purple.d[i]).min(1.0);
+        taken += usize::from(keep < 0.7);
+        a.d[i] *= keep;
+        b.d[i] *= keep;
+    }
+    taken as f32 / purple.d.len().max(1) as f32
+}
+
 /// The hue bright blues lean from most, 235° in Oklab, as its cosine and sine.
 const BLUE_HUE: (f32, f32) = (-0.573_576, -0.819_152);
 /// How far from it they still lean, 50°, as a cosine.
@@ -1489,6 +1531,13 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
         if blue {
             (a.d[i], b.d[i]) = truer_blue(lightness.d[i], a.d[i], b.d[i]);
         }
+    }
+
+    if s.on("defringe") {
+        let share = defringe(&lightness, &mut a, &mut b, long_edge);
+        report.add("fringes", json!({"applied": true, "share": round_to(share, 5)}));
+    } else {
+        report.skipped("fringes", "switched_off", json!({}));
     }
 
     // Black/white point.
@@ -2026,6 +2075,32 @@ mod tests {
             assert!(now <= last && last - now < 0.02 || last == f32::MAX, "a step at {i}");
             last = now;
         }
+    }
+
+    /// A thin purple fringe on the dark side of a bright edge loses its purple,
+    /// and a purple thing beside the same edge, or a thin one on grey, does not.
+    #[test]
+    fn a_purple_fringe_goes_and_a_purple_thing_stays() {
+        let (w, h) = (600usize, 80usize);
+        let (pa, pb) = (0.15 * PURPLE_HUE.0, 0.15 * PURPLE_HUE.1);
+        // Lightness and purple, by column.
+        let run = |of: &dyn Fn(usize) -> (f32, bool)| {
+            let (mut l, mut a, mut b) = (Plane::new(w, h), Plane::new(w, h), Plane::new(w, h));
+            for i in 0..w * h {
+                let (light, purple) = of(i % w);
+                l.d[i] = light;
+                (a.d[i], b.d[i]) = if purple { (pa, pb) } else { (0.0, 0.0) };
+            }
+            defringe(&l, &mut a, &mut b, w);
+            let row = 40 * w;
+            move |x: usize| a.d[row + x].hypot(b.d[row + x])
+        };
+        let fringe = run(&|x| (if x < 300 { 0.2 } else { 0.9 }, x == 299));
+        assert!(fringe(299) < 0.07, "{}", fringe(299));
+        let thing = run(&|x| (if x < 300 { 0.2 } else { 0.9 }, x < 300));
+        assert!((100..300).all(|x| thing(x) > 0.14), "a purple thing lost its colour");
+        let line = run(&|x| (0.5, x == 299));
+        assert!(line(299) > 0.14, "a purple line on grey lost its colour");
     }
 
     /// Bright blues are turned toward cyan, and nothing else is: the hues stay in

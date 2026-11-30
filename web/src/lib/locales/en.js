@@ -568,6 +568,7 @@ export default {
   'merge.shifts': 'Alignment moved the frames by up to {pixels} px.',
   'merge.noShifts': 'The frames were already lined up.',
   'merge.ghosted': '{percent} of the picture was taken from the reference frame alone, where something had moved.',
+  'merge.covered': 'The frames do not overlap at the edges, so those are cropped. You can change the crop in the Framing step.',
   'merge.uncovered': '{percent} of the picture was too dark or bright in every frame. Another exposure would catch it.',
   'merge.develop': 'Develop this picture',
   'merge.again': 'Merge another bracket',

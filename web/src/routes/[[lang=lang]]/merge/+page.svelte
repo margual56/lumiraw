@@ -285,6 +285,11 @@
     app.rollAt = -1;
     app.id = info.id;
     app.info = info;
+    // The edges not every frame covers start out of the crop, to be put back there.
+    if (info.merge?.covered) {
+      app.settings.framing.crop = info.merge.covered;
+      app.settings.framing.auto_fit = false;
+    }
     app.step = FRAME;
     app.message = '';
     goto(localized('/'));
@@ -556,6 +561,7 @@
             <li>{maxShift > 0
               ? t('merge.shifts', { pixels: maxShift })
               : t('merge.noShifts')}</li>
+            {#if result.merge.covered}<li>{t('merge.covered')}</li>{/if}
             {#if result.merge.ghosted > 0}
               <li>{t('merge.ghosted', { percent: percent(result.merge.ghosted) })}</li>
             {/if}

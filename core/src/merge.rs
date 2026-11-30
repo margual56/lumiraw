@@ -265,6 +265,9 @@ pub struct Notes {
     /// Fraction of the frame no exposure captured well: blown in the darkest
     /// frame, or lost in the noise of the brightest.
     pub uncovered: f32,
+    /// The part of the frame every frame covers, in fractions of it and in its
+    /// shape, when that is short of the whole by enough to show at the edges.
+    pub covered: Option<crate::geometry::Rect>,
     pub range_stops: f32,
     /// How many stops below the reference frame's light the merged frame is
     /// expressed in: it is in the darkest frame's, so a value at 1 was clipped
@@ -522,6 +525,7 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
         }
     }
     notes.warps = warps.clone();
+    notes.covered = covered(&warps, w, h);
 
     // A frame given more light is a better measurement of the same radiance,
     // and not by a little. Gain is not light, but it lifts the light over the
@@ -744,6 +748,52 @@ fn visit(frames: &[Frame], shifts: &[(i32, i32)], reference: usize, scale: &[f32
             look((y * w + x) * 3, level, [px[0] * s, px[1] * s, px[2] * s]);
         }
     }
+}
+
+/// How much of a side may be uncovered before it is worth cropping, and the most
+/// worth cropping for it: past that the frames hardly overlap.
+const UNCOVERED_LEAST: f32 = 0.002;
+const UNCOVERED_MOST: f32 = 0.12;
+
+/// The largest part of a `w` by `h` frame, in its shape, that every warp covers.
+fn covered(warps: &[Warp], w: usize, h: usize) -> Option<crate::geometry::Rect> {
+    let seen = |x: usize, y: usize| warps.iter().all(|m| m.source(x, y, w, h).is_some());
+    // Left, top, right, bottom: each side taken in until all along it is seen.
+    let (mut l, mut t, mut r, mut b) = (0usize, 0usize, w, h);
+    let (step_x, step_y) = ((w / 600).max(1), (h / 400).max(1));
+    let most = |size: usize| (size as f32 * UNCOVERED_MOST) as usize;
+    loop {
+        let ys = || (t..b).step_by(step_y).chain([b - 1]);
+        let xs = || (l..r).step_by(step_x).chain([r - 1]);
+        let sides = [ys().all(|y| seen(l, y)), xs().all(|x| seen(x, t)),
+                     ys().all(|y| seen(r - 1, y)), xs().all(|x| seen(x, b - 1))];
+        if sides == [true; 4] {
+            break;
+        }
+        // The worst side first: a corner is missing from two, and one may do.
+        let missing = [ys().filter(|y| !seen(l, *y)).count() * w,
+                       xs().filter(|x| !seen(*x, t)).count() * h,
+                       ys().filter(|y| !seen(r - 1, *y)).count() * w,
+                       xs().filter(|x| !seen(*x, b - 1)).count() * h];
+        match (0..4).max_by_key(|k| missing[*k]).unwrap_or(0) {
+            0 => l += 1 + w / 3000,
+            1 => t += 1 + h / 3000,
+            2 => r -= 1 + w / 3000,
+            _ => b -= 1 + h / 3000,
+        }
+        if l > most(w) || w - r > most(w) || t > most(h) || h - b > most(h) {
+            return None;
+        }
+    }
+    let gone = |v: usize, size: usize| v as f32 / size as f32;
+    if [gone(l, w), gone(t, h), gone(w - r, w), gone(h - b, h)].iter().all(|g| *g < UNCOVERED_LEAST) {
+        return None;
+    }
+    // In the frame's own shape, in the middle of that.
+    let (x, y) = (gone(l, w), gone(t, h));
+    let (rw, rh) = (gone(r - l, w), gone(b - t, h));
+    let k = rw.min(rh);
+    Some((x + 0.5 * (rw - k), y + 0.5 * (rh - k), k, k))
 }
 
 /// How much of a deep shadow's noise is the sensor's being read, against the
@@ -2192,6 +2242,24 @@ mod tests {
                 "the merge decided to remove nothing without saying so");
         assert_eq!(notes.ghosted, 0.0, "the merge was substituted into on a static scene");
         assert_eq!(notes.deghost_used, 0.0);
+    }
+
+    /// What frames that moved cover between them, in the frame's shape; nothing to
+    /// crop where they hardly moved, nor where they hardly overlap.
+    #[test]
+    fn the_edges_not_every_frame_covers_are_found() {
+        let of = |dx, dy| covered(&[Warp::IDENTITY, Warp::shift((dx, dy))], 6000, 4000);
+        assert_eq!(of(0, 0), None);
+        assert_eq!(of(6, 4), None, "a hair");
+        assert_eq!(of(3000, 0), None, "half the frame");
+        let (x, y, w, h) = of(-200, 80).unwrap();
+        assert_eq!(w, h, "the frame's own shape");
+        assert!(w > 0.95 && w <= 1.0 - 200.0 / 6000.0 + 1e-3);
+        let inside = |px: f32, py: f32| Warp::shift((-200, 80))
+            .source((px * 6000.0) as usize, (py * 4000.0) as usize, 6000, 4000).is_some();
+        for (px, py) in [(x, y), (x + w - 1e-3, y), (x, y + h - 1e-3), (x + w - 1e-3, y + h - 1e-3)] {
+            assert!(inside(px, py), "({px}, {py}) is not covered");
+        }
     }
 
     /// With one sensitivity throughout, a frame is worth the light it was given;

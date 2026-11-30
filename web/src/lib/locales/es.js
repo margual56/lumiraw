@@ -567,6 +567,7 @@ export default {
   'merge.shifts': 'La alineación movió las tomas hasta {pixels} px.',
   'merge.noShifts': 'Las tomas ya estaban alineadas.',
   'merge.ghosted': 'El {percent} de la imagen se tomó solo de la toma de referencia, donde algo se había movido.',
+  'merge.covered': 'Las tomas no coinciden en los bordes, así que se recortan. Puedes cambiar el recorte en el paso de encuadre.',
   'merge.uncovered': 'El {percent} de la imagen estaba demasiado oscuro o claro en todas las tomas. Otra exposición lo recogería.',
   'merge.develop': 'Revelar esta imagen',
   'merge.again': 'Fusionar otro horquillado',

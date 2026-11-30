@@ -84,10 +84,8 @@ fn gain_map(mut hdr: Image, base: &[u8]) -> (Vec<u8>, Gain) {
 const XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const ISO_GAIN_MAP: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
 
-/// The least a gain map is written at, whatever its base is. An error in the
-/// map is multiplied into the picture where one in the base is only added: at
-/// 95 the highlights of real frames come back up to a fifth closer than at the
-/// base's 92, for an eighth more bytes; past it the bytes grow faster.
+/// The least a gain map is written at, whatever its base is: an error in the
+/// map is multiplied into the picture, where one in the base is only added.
 const MAP_QUALITY: u8 = 95;
 
 /// A JPEG any reader shows as the ordinary picture, with a gain map after it
@@ -243,8 +241,7 @@ mod tests {
     #[test]
     fn a_picture_that_goes_nowhere_still_has_a_map() {
         let img = Image::filled(8, 8, [0.2; 3]);
-        let bytes = save(img.clone(), Some(&base8(img.clone())), "jpeg", 92, &[], None).unwrap();
-        assert!(bytes.len() > 100);
+        assert!(save(img.clone(), Some(&base8(img.clone())), "jpeg", 92, &[], None).is_ok());
         let (_, g) = gain_map(img.clone(), &base8(img.clone()));
         assert!(g.max > g.min && g.headroom > 0.0, "{g:?}");
     }

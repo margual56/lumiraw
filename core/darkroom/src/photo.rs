@@ -224,7 +224,8 @@ impl Photo {
         } else {
             let (fmt, quality) = (&export.format, export.quality.clamp(1, 100));
             let bytes = match export.space {
-                ColourSpace::Srgb | ColourSpace::Hdr => {
+                ColourSpace::Hdr => unreachable!("returned above"),
+                ColourSpace::Srgb => {
                     output::save_in(&image, fmt, quality, meta, modified, output::Space::Srgb)?
                 }
                 ColourSpace::Cmyk(intent) => crate::colour::with_profile(|profile| {

@@ -393,8 +393,8 @@ impl Development {
     }
 
     /// Develop the picture for an HDR screen (`kit::Range::Hdr`): what `render`
-    /// develops, up to about white, and past it the light `render` has to
-    /// squeeze under it.
+    /// develops up to the middle of the frame, and from there up more of the light
+    /// `render` has to squeeze under white.
     pub fn render_hdr(&mut self, settings: &Settings, long_edge: Option<usize>, crop: bool,
                       progress: Option<&mut dyn FnMut(f32, &str)>) -> Image {
         if long_edge.is_none() {

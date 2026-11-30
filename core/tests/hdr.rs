@@ -1,5 +1,4 @@
-//! Developing for an HDR screen: the ordinary picture up to about white, and
-//! past it the light the ordinary one has to squeeze.
+//! Developing for an HDR screen; see `Development::render_hdr`.
 
 mod common;
 use common::*;
@@ -97,10 +96,13 @@ fn a_grade_goes_on_past_white() {
 }
 
 #[test]
-fn grain_stays_in_range() {
-    let s = Settings::from_json(&json!({"grain": 1.0}));
-    let (_, hdr) = both(bright(), &s);
-    assert!(hdr.px().iter().all(|p| p.iter().all(|v| (-0.5..=kit::HDR_PEAK).contains(v))));
+fn grain_stops_at_white() {
+    let (_, plain) = both(bright(), &Settings::default());
+    let (_, hdr) = both(bright(), &Settings::from_json(&json!({"grain": 1.0})));
+    let pairs = || plain.px().iter().zip(hdr.px());
+    assert!(pairs().filter(|(p, _)| kit::luminance_px(*p) > 1.05)
+                .all(|(p, g)| (0..3).all(|c| (p[c] - g[c]).abs() < 1e-3)), "grain past white");
+    assert!(pairs().any(|(p, g)| (p[0] - g[0]).abs() > 0.01), "no grain at all");
 }
 
 #[test]

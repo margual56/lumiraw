@@ -272,7 +272,7 @@ export default {
   'colour.proofTag': 'Proof: {name}',
   'hdr.label': 'HDR',
   'hdr.hint': 'Highlights brighter than white, as the sensor recorded them, on screens that can show them.',
-  'hdr.in.jpeg': 'The JPEG carries both: any viewer shows the ordinary picture, and an HDR one the brighter highlights.',
+  'hdr.in.jpeg': 'The JPEG carries both versions: any viewer shows the ordinary picture, and an HDR one the brighter highlights.',
   'hdr.in.png16': 'PQ in BT.2020. A viewer without HDR may show it washed out; JPEG is safe everywhere.',
   'hdr.in.tiff': 'Linear light in 32-bit floats, for editing further. Few viewers open it.',
   'hdr.screen': 'This screen or browser does not report HDR, so the picture here looks as it would without it.',

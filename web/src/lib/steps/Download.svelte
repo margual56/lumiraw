@@ -26,8 +26,8 @@
   const webp = typeof document !== 'undefined'
     && document.createElement('canvas').toDataURL('image/webp').startsWith('data:image/webp');
   // CMYK goes into JPEG and TIFF only, HDR into those and 16-bit PNG. The
-  // format chosen is kept as it was
-  // made; while the space rules it out, the first format that can is used.
+  // format chosen is kept as it was made; while the space rules it out, the
+  // first format that can is used.
   const cmyk = $derived(exportsCmyk());
   const hdr = $derived(exportsHdr());
   const formats = $derived((app.info?.formats ?? [])

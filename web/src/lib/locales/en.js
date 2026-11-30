@@ -444,6 +444,7 @@ export default {
   'reason.not_applied': 'not applied',
   'reason.sharp_enough': 'already sharp',
   'reason.not_asked': 'off until you ask for it',
+  'reason.evened_by_the_file': 'the file evens it itself',
   'reason.no_vignetting_calibration': 'no vignetting calibration',
   'reason.no_geometry_calibration': 'no geometry calibration',
   'reason.lensfun_unavailable': 'lensfun is not available',

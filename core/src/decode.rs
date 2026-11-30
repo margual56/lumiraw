@@ -31,6 +31,8 @@ pub struct Meta {
     /// How far away the lens was focused, in metres; zero when the file does
     /// not say, infinite at infinity.
     pub focus_m: f32,
+    /// Whether the file's own gain maps have evened the lens's shading already.
+    pub shading_evened: bool,
     /// How many stops of exposure a merged frame was put together from; zero
     /// for a frame straight from the camera.
     pub bracket_stops: f32,
@@ -75,6 +77,7 @@ pub fn decode(bytes: &[u8], denoiser: Option<Denoiser>) -> Result<Decoded, Decod
     meta.lens_identified = identified_lens(bytes)
         .filter(|(_, lens)| !crate::lensdb::specs_differ(lens, &meta.lens_model));
     meta.focus_m = sony_focus_distance(bytes, &meta);
+    meta.shading_evened = raw.evens_shading();
     Ok(develop_raw(&raw, meta, denoiser))
 }
 

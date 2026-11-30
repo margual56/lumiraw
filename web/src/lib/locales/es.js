@@ -443,6 +443,7 @@ export default {
   'reason.not_applied': 'no aplicada',
   'reason.sharp_enough': 'ya está nítida',
   'reason.not_asked': 'desactivada hasta que la pidas',
+  'reason.evened_by_the_file': 'ya lo corrige el propio archivo',
   'reason.no_vignetting_calibration': 'sin calibración de viñeteo',
   'reason.no_geometry_calibration': 'sin calibración geométrica',
   'reason.lensfun_unavailable': 'lensfun no está disponible',

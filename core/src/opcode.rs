@@ -99,6 +99,12 @@ impl GainMap {
         Some(self.between(self.place(y, h, 0), self.place(x, w, 1), plane))
     }
 
+    /// Whether it is more than a gain for the whole frame.
+    pub fn varies(&self) -> bool {
+        let (low, high) = self.gains.iter().fold((f32::MAX, 0f32), |(l, h), g| (l.min(*g), h.max(*g)));
+        high > 1.05 * low
+    }
+
     /// Where a row (0) or a column (1) of the active area is on the grid: the points
     /// before and after it, and how far between them.
     pub fn place(&self, i: usize, size: usize, k: usize) -> Place {
@@ -160,6 +166,8 @@ mod tests {
     fn a_gain_map_is_read_and_interpolated() {
         let maps = gain_maps(&list());
         assert_eq!(maps.len(), 1);
+        assert!(maps[0].varies());
+        assert!(!GainMap { gains: vec![2.0; 4], ..maps[0].clone() }.varies());
         let at = |x, y| maps[0].at(x, y, 0, 10, 10);
         assert_eq!(at(2, 4), None, "a column it says nothing of");
         assert!((at(5, 4).unwrap() - (1.0 + 2.0 * 0.55)).abs() < 1e-6);

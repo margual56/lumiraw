@@ -273,7 +273,11 @@ impl Development {
                 if let Some(cb) = progress.as_mut() {
                     cb(0.02, "vignetting");
                 }
-                let info = lensdb::apply_vignetting(src.to_mut(), m);
+                let info = if self.meta.shading_evened {
+                    json!({"applied": false, "reason": "evened_by_the_file"})
+                } else {
+                    lensdb::apply_vignetting(src.to_mut(), m)
+                };
                 infos.insert("vignetting".into(), info);
             }
             if s.on("lens_distortion") || s.on("lens_tca") {
@@ -1215,6 +1219,10 @@ mod tests {
         let meta = Meta { make: "SONY".into(), model: "ILCE-5000".into(),
                           lens_model: "E 30mm F1.4".into(), focal_mm: 30.0, aperture: 1.4,
                           ..Meta::default() };
+        let even = Meta { shading_evened: true, ..meta.clone() };
+        let mut even = Development::from_frame("test", Image::new(96, 64), even, Vec::new(), Some(&db));
+        let (_, report) = even.render(&Settings::default(), Some(64), true, None);
+        assert_eq!(report.get("vignetting")["reason"], "evened_by_the_file");
         let mut dev = Development::from_frame("test", Image::new(96, 64), meta, Vec::new(), Some(&db));
         let found = |dev: &mut Development, s: &Settings| {
             let (_, report) = dev.render(s, Some(64), true, None);

@@ -144,6 +144,11 @@ impl Raw {
         self.gains.iter().filter_map(|m| m.at(x, y, c, w, h)).product()
     }
 
+    /// Whether the file's gain maps differ enough over the frame to be its lens's.
+    pub fn evens_shading(&self) -> bool {
+        self.gains.iter().any(GainMap::varies)
+    }
+
     /// `gain_at` for every photosite of a mosaic. Where a column is on each map's
     /// grid is worked out once.
     pub fn even_out(&self, mosaic: &mut Plane) {

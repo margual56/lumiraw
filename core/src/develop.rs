@@ -44,6 +44,8 @@ pub struct Development {
     /// developed from, so that moving a wheel, a curve or the mixer develops only
     /// the end of the pipeline again; see `Graded`.
     graded: Option<Graded>,
+    /// The same of the HDR picture.
+    graded_hdr: Option<Graded>,
     /// The sky and subject masks found for a framing, keyed on it.
     masks: Option<(String, crate::masks::Masks)>,
     /// Whether deep noise reduction was asked for when the file was opened,
@@ -54,8 +56,9 @@ pub struct Development {
     saturation: Vec<u8>,
 }
 
-/// A preview developed up to `finish`, and everything that went into it.
-struct Graded {
+/// Everything that goes into a development up to `finish`.
+#[derive(PartialEq)]
+struct GradedKey {
     /// The settings with everything `finish` reads put back to its default.
     settings: Settings,
     long_edge: Option<usize>,
@@ -63,6 +66,11 @@ struct Graded {
     /// Which of the sky and subject masks there were: the subject arrives
     /// once its model is loaded, with no setting changing.
     masks: (bool, bool),
+}
+
+/// A preview developed up to `finish`.
+struct Graded {
+    key: GradedKey,
     image: Image,
     report: Report,
     /// What the automatic corrections decided for it.
@@ -174,6 +182,7 @@ impl Development {
             baseline: None,
             full_frame: None,
             graded: None,
+            graded_hdr: None,
             masks: None,
             deep_denoise: None,
             saturation: Vec::new(),
@@ -196,6 +205,7 @@ impl Development {
             self.cache.clear();
             self.baseline = None;
             self.graded = None;
+            self.graded_hdr = None;
             self.full_frame = None;
             self.masks = None;
         }
@@ -350,10 +360,8 @@ impl Development {
         }
         // A full-size render applies what the preview decided.
         let decided = long_edge.is_none().then(|| self.decide(settings));
+        let key = self.graded_key(settings, long_edge, crop);
         let masks = self.masks_for(settings);
-        let mask_kinds = (masks.get(crate::masks::Kind::Sky).is_some(),
-                          masks.get(crate::masks::Kind::Subject).is_some());
-        let upstream = before_finish(settings);
         let mut report = Report::new();
         let measured_width = self.focus_width();
         let (rgb, decided, stats_rect) = self.grade_frame(settings, long_edge, crop, Range::Sdr,
@@ -378,10 +386,7 @@ impl Development {
         // Only previews are kept: a full-size frame is too big to hold twice.
         // The one a full-size frame was decided on stays.
         if long_edge.is_some() {
-            self.graded = Some(Graded {
-                settings: upstream, long_edge, crop, masks: mask_kinds,
-                image: rgb.clone(), report: report.clone(), decided,
-            });
+            self.graded = Some(Graded { key, image: rgb.clone(), report: report.clone(), decided });
         }
         let window = Window::whole(&rgb);
         (finish(rgb, settings, window, Range::Sdr, &mut report), report)
@@ -400,10 +405,22 @@ impl Development {
             None => self.decide(settings),
             Some(_) => self.decide_at(settings, long_edge, crop),
         };
-        let masks = self.masks_for(settings);
+        let key = self.graded_key(settings, long_edge, crop);
         let mut report = Report::new();
-        let (rgb, ..) = self.grade_frame(settings, long_edge, crop, Range::Hdr, Some(decided),
-                                         &masks, progress, &mut report);
+        let rgb = match self.graded_hdr.as_ref().filter(|g| long_edge.is_some() && g.key == key) {
+            Some(g) => g.image.clone(),
+            None => {
+                let masks = self.masks_for(settings);
+                let (rgb, decided, _) = self.grade_frame(settings, long_edge, crop, Range::Hdr,
+                                                         Some(decided), &masks, progress,
+                                                         &mut report);
+                if long_edge.is_some() {
+                    self.graded_hdr = Some(Graded { key, image: rgb.clone(),
+                                                    report: Report::new(), decided });
+                }
+                rgb
+            }
+        };
         let window = Window::whole(&rgb);
         finish(rgb, settings, window, Range::Hdr, &mut report)
     }
@@ -451,14 +468,20 @@ impl Development {
     /// these settings.
     fn kept(&mut self, settings: &Settings, long_edge: Option<usize>, crop: bool)
             -> Option<&Graded> {
+        let key = self.graded_key(settings, long_edge, crop);
+        self.graded.as_ref().filter(|g| long_edge.is_some() && g.key == key)
+    }
+
+    fn graded_key(&mut self, settings: &Settings, long_edge: Option<usize>, crop: bool)
+                  -> GradedKey {
         let masks = self.masks_for(settings);
-        let mask_kinds = (masks.get(crate::masks::Kind::Sky).is_some(),
-                          masks.get(crate::masks::Kind::Subject).is_some());
-        let upstream = before_finish(settings);
-        self.graded.as_ref().filter(|g| {
-            long_edge.is_some() && g.long_edge == long_edge && g.crop == crop
-                && g.masks == mask_kinds && g.settings == upstream
-        })
+        GradedKey {
+            settings: before_finish(settings),
+            long_edge,
+            crop,
+            masks: (masks.get(crate::masks::Kind::Sky).is_some(),
+                    masks.get(crate::masks::Kind::Subject).is_some()),
+        }
     }
 
     /// What the automatic corrections decide for these settings, measured on
@@ -1016,6 +1039,22 @@ mod tests {
         let (cropped, uncropped) = (gain(true), gain(false));
         assert!((cropped - uncropped).abs() < 0.25,
                 "the empty corners moved the exposure from {cropped} to {uncropped} EV");
+    }
+
+    /// The same of the HDR preview, which is kept on its own.
+    #[test]
+    fn a_kept_hdr_preview_gives_the_same_picture() {
+        let mut graded = Settings::default();
+        graded.wheels.shadows = crate::wheels::Wheel { hue: 200.0, amount: 0.6, lum: 0.4 };
+        let mut warmer = graded.clone();
+        warmer.temperature = 0.5;
+        let fresh = |s: &Settings| development().render_hdr(s, Some(64), true, None).d;
+        let mut dev = development();
+        dev.render_hdr(&Settings::default(), Some(64), true, None);
+        assert!(dev.graded_hdr.is_some(), "the HDR preview was not kept");
+        for s in [&graded, &warmer, &graded] {
+            assert_eq!(dev.render_hdr(s, Some(64), true, None).d, fresh(s));
+        }
     }
 
     /// Matched to its own picture with a tint graded in, a photograph gets

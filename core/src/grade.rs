@@ -345,6 +345,7 @@ impl Settings {
             s.framing.perspective_h = g("perspective_h");
             s.framing.auto_fit = fr.get("auto_fit").and_then(|x| x.as_bool()).unwrap_or(true);
             s.framing.crop = fr.get("crop").and_then(rect_of);
+            s.framing.within = fr.get("within").and_then(rect_of);
         }
         if let Some(en) = obj.get("enabled").and_then(|x| x.as_object()) {
             for (k, v) in en {

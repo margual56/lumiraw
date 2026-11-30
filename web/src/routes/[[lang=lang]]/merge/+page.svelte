@@ -285,11 +285,8 @@
     app.rollAt = -1;
     app.id = info.id;
     app.info = info;
-    // The edges not every frame covers start out of the crop, to be put back there.
-    if (info.merge?.covered) {
-      app.settings.framing.crop = info.merge.covered;
-      app.settings.framing.auto_fit = false;
-    }
+    // The edges not every frame covers are fitted out, until a crop is drawn.
+    app.settings.framing.within = info.merge?.covered ?? null;
     app.step = FRAME;
     app.message = '';
     goto(localized('/'));

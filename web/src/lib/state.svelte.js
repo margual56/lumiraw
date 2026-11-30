@@ -18,7 +18,8 @@ export const blankWheels = () => ({ shadows: wheel(), midtones: wheel(), highlig
                                     global: wheel(), balance: 0, blending: 0.5 });
 
 export const defaultSettings = () => ({
-  framing: { angle: 0, perspective_v: 0, perspective_h: 0, crop: null, auto_fit: true },
+  framing: { angle: 0, perspective_v: 0, perspective_h: 0, crop: null, auto_fit: true,
+             within: null },   // the part of a merge every frame covers
   exposure_rect: null,
   exposure_bias: 0,
   shadows: 0,

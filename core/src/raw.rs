@@ -79,6 +79,8 @@ pub struct Raw {
     /// What a DNG evens its lens's shading out with, over its active area: x, y,
     /// width and height.
     gains: Vec<GainMap>,
+    /// DNGPrivateData, in which a merge's own DNG says what it is.
+    private: Vec<u8>,
     active: (usize, usize, usize, usize),
 }
 
@@ -105,6 +107,7 @@ impl Raw {
             black: BlackPattern { levels: vec![black], w: 1, h: 1, cpp: 1 },
             white: vec![white],
             gains: Vec::new(),
+            private: Vec::new(),
             active: (0, 0, width, height),
         }
     }
@@ -142,6 +145,11 @@ impl Raw {
         let (x0, y0, w, h) = self.active;
         let (Some(x), Some(y)) = (x.checked_sub(x0), y.checked_sub(y0)) else { return 1.0 };
         self.gains.iter().filter_map(|m| m.at(x, y, c, w, h)).product()
+    }
+
+    /// What a file that is a merge this application wrote says of it.
+    pub fn merged(&self) -> Option<crate::dng::Kept> {
+        crate::dng::Kept::read(&self.private).filter(|_| self.cpp == 3)
     }
 
     /// Whether the file's gain maps differ enough over the frame to be its lens's.
@@ -344,6 +352,10 @@ pub fn load(bytes: &[u8]) -> Result<Raw, DecodeError> {
     let tiff = GenericTiffReader::new_with_buffer(bytes, 0, 0, None).ok();
     let gains = tiff.as_ref().map(gain_maps).unwrap_or_default();
     let deltas = tiff.as_ref().map(black_deltas).unwrap_or_default();
+    let private = match tiff.as_ref().and_then(|t| value(t, DngTag::DNGPrivateData)) {
+        Some(Value::Byte(v)) => v.clone(),
+        _ => Vec::new(),
+    };
     let lifted = take_black_deltas(&mut data, raw.width * raw.cpp, raw.cpp, origin,
                                    &deltas);
 
@@ -418,6 +430,7 @@ pub fn load(bytes: &[u8]) -> Result<Raw, DecodeError> {
         black,
         white,
         gains,
+        private,
         active,
     })
 }

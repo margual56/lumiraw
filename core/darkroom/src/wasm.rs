@@ -428,6 +428,19 @@ pub extern "C" fn ar_exposure(ptr: *const u8, len: usize) -> i32 {
     0
 }
 
+/// The open merge as a DNG, in the bytes buffer.
+#[no_mangle]
+pub extern "C" fn ar_merge_dng(now_ptr: *const u8, now_len: usize) -> i32 {
+    let now = text_at(now_ptr, now_len);
+    match with_photo(|photo| photo.dng(Some(&now).filter(|s| !s.is_empty()).map(|s| s.as_str()))) {
+        Some(bytes) => {
+            BYTES.with(|b| *b.borrow_mut() = bytes);
+            0
+        }
+        None => set_error("no image open", "no_session"),
+    }
+}
+
 /// Read how bright the camera made the open photograph, from its file.
 #[no_mangle]
 pub extern "C" fn ar_match_camera(ptr: *const u8, len: usize) {

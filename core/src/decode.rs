@@ -41,6 +41,9 @@ pub struct Meta {
     /// How many stops of highlights a merged frame holds above what its
     /// reference frame could: that frame's ceiling is at 2 to the minus this.
     pub kept_above_stops: f32,
+    /// The part of a merged frame that every one of its frames covers, where that
+    /// is not all of it.
+    pub covered: Option<crate::geometry::Rect>,
 }
 
 pub struct Decoded {
@@ -70,6 +73,11 @@ pub fn decode(bytes: &[u8], denoiser: Option<Denoiser>) -> Result<Decoded, Decod
     }
     if meta.model.is_empty() {
         meta.model = raw.model.clone();
+    }
+    if let Some(kept) = raw.merged() {
+        let mut img = Image { w: raw.width, h: raw.height, d: raw.data };
+        kept.restore(&mut img, &mut meta);
+        return Ok(Decoded { img, meta, saturation: Vec::new() });
     }
     meta.embedded_lens = embedded_lens(bytes, &meta.make);
     // rawler's lens numbers are sometimes wrong ("Viltrox 40mm F2.5" for a
@@ -1517,6 +1525,9 @@ pub fn collect_exif(bytes: &[u8]) -> Vec<crate::exif::Entry> {
         0x0117, 0x011C, 0x0118, 0x0119, 0x013D, 0x0142, 0x0143, 0x0144, 0x0145, 0x014A,
         0x0201, 0x0202, 0x828D, 0x828E, 0x8769, 0x8825, 0xC61A, 0xC61B, 0xC61C, 0xC61D,
         0xC61E, 0xC61F, 0xC620, 0xC621, 0xC622, 0xC623, 0xC624, 0xC625, 0xC626, 0xC627,
+        // SampleFormat; DNGVersion to UniqueCameraModel; AsShotNeutral,
+        // BaselineExposure and CalibrationIlluminant1.
+        0x0153, 0xC612, 0xC613, 0xC614, 0xC628, 0xC62A, 0xC65A,
         // DNGPrivateData: four bytes that are an *offset* into the raw, where
         // the vendor's private block lives.
         0xC634,

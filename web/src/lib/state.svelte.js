@@ -206,7 +206,7 @@ export const canCmyk = () => cmykOk;
 // A merged bracket is shot for its range, so it is written in HDR unless the
 // photographer says otherwise; that choice is kept apart from the one for
 // single photographs.
-const spaceFor = $derived(app.info?.merge ? 'mergeSpace' : 'space');
+const spaceFor = $derived(app.info?.bracket ? 'mergeSpace' : 'space');
 export const setSpace = (space) => { app.colour[spaceFor] = space; };
 const space = $derived.by(() => {
   const chosen = app.colour[spaceFor];

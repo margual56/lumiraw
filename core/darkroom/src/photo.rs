@@ -195,6 +195,11 @@ impl Photo {
         Ok((bytes, report, toggles))
     }
 
+    /// A merged frame as a DNG, undeveloped.
+    pub fn dng(&self, modified: Option<&str>) -> Vec<u8> {
+        self.dev.dng(modified)
+    }
+
     /// Show `before` as bright as the picture the camera embedded in the file, if it
     /// did; some take most of a second to read.
     pub fn match_camera(&mut self, bytes: &[u8]) {

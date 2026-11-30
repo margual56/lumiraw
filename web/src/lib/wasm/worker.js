@@ -565,6 +565,13 @@ async function mergeFinish({ align, deghost }) {
   return ensureLenses(info);
 }
 
+/** The merge being developed, as a DNG. */
+function mergeDng() {
+  const rc = withString(stamp(), (np, nl) => wasm.ar_merge_dng(np, nl));
+  if (rc !== 0) fail(readJson());
+  return { blob: new Blob([encodedBytes()], { type: 'image/x-adobe-dng' }) };
+}
+
 /** How a file says it was taken, from its first bytes, for a list of frames. */
 function exposure({ buffer }) {
   withBytes(new Uint8Array(buffer), (p, n) => wasm.ar_exposure(p, n));
@@ -612,7 +619,7 @@ const HANDLERS = { open, render, renderHdr, region, regionHdr, releaseRegion, th
                    compare, looks, curves, match, skin, mask,
                    lutLoad, lutClear, profile, profileLoad, profileClear,
                    export: exportImage,
-                   mergeAdd, mergeRemove, mergeReset, mergeFinish, mergeCheck,
+                   mergeAdd, mergeRemove, mergeReset, mergeFinish, mergeCheck, mergeDng,
                    exposure, stackBegin, stackAdd, stackReset, stackFinish };
 
 async function handle({ type, id, ...rest }) {

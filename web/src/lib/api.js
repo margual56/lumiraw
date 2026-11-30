@@ -214,6 +214,9 @@ export async function mergeFinish(options) {
   return { ...info, id: photoId(), original_name: info.file };
 }
 
+/** The merge being developed, as a DNG: { blob }. */
+export const mergeDng = () => call('mergeDng');
+
 /** How a file says it was taken (shutter, aperture, ISO, when), from its
  *  first bytes, without decoding it. */
 export async function exposure(file) {

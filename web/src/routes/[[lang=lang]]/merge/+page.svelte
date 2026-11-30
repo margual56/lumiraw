@@ -7,7 +7,7 @@
   import Meta from '$lib/components/Meta.svelte';
   import * as api from '$lib/api.js';
   import { t, n, signed, shutter, loose, localized } from '$lib/i18n.svelte.js';
-  import { errorText, RAW_ACCEPT } from '$lib/format.js';
+  import { errorText, saveFile, RAW_ACCEPT } from '$lib/format.js';
   import { app, mergesHdr, resetForNewPhoto, FRAME } from '$lib/state.svelte.js';
 
   /** How the frames are combined. The exposure merge decodes each frame as it
@@ -297,10 +297,26 @@
     app.id = info.id;
     app.info = info;
     // The edges not every frame covers are fitted out, until a crop is drawn.
-    app.settings.framing.within = info.merge?.covered ?? null;
+    app.settings.framing.within = info.covered ?? null;
     app.step = FRAME;
     app.message = '';
     goto(localized('/'));
+  }
+
+  /** The merge as it is, to be developed another day or elsewhere. */
+  async function saveDng() {
+    app.busy = true;
+    app.busyKey = 'busy.mergeDng';
+    error = '';
+    try {
+      const { blob } = await api.mergeDng();
+      saveFile(blob, `${result.referenceName.replace(/\.[^.]+$/, '')}_merge.dng`);
+    } catch (err) {
+      error = errorText(err);
+    } finally {
+      app.busy = false;
+      app.busyKey = '';
+    }
   }
 
   const percent = (value) => `${n(value * 100, value < 0.01 ? 2 : 1)} %`;
@@ -592,8 +608,10 @@
           </ul>
           <div class="flex flex-wrap gap-2.5">
             <button onclick={develop}>{t('merge.develop')}</button>
+            <button class="ghost" onclick={saveDng} disabled={app.busy}>{t('merge.dng')}</button>
             <button class="ghost" onclick={clear}>{t('merge.again')}</button>
           </div>
+          <p class="hint">{t('merge.dngHint')}</p>
         </section>
       {/if}
     </div>

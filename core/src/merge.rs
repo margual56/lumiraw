@@ -739,6 +739,7 @@ pub fn merged_meta(frames: &[Frame], notes: &Notes) -> Meta {
     meta.exposure_comp = if comps.is_empty() { 0.0 } else { 0.5 * (lo + hi) };
     meta.bracket_stops = notes.range_stops;
     meta.kept_above_stops = notes.units_stops;
+    meta.covered = notes.covered;
     meta
 }
 

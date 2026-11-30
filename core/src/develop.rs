@@ -113,6 +113,13 @@ pub struct Region {
     pub full_h: usize,
 }
 
+impl Development {
+    /// The frame as a DNG; see `dng`.
+    pub fn dng(&self, modified: Option<&str>) -> Vec<u8> {
+        crate::dng::write(&self.linear, &self.meta, &self.exif, modified)
+    }
+}
+
 impl Region {
     /// Where the piece is, as the interface takes it.
     pub fn place(&self) -> Value {
@@ -985,6 +992,9 @@ impl Development {
             // and whether the camera wrote corrections of its own.
             "lens_choices": self.lenses.as_ref().map_or(Vec::new(), |db| db.lenses.iter()
                 .map(|l| json!({"model": l.model, "name": lensdb::full_name(l)})).collect()),
+            // A merged bracket, and the part of it worth keeping.
+            "bracket": self.meta.bracket_stops > 0.0,
+            "covered": self.meta.covered,
             "lens_camera": self.meta.embedded_lens.is_some(),
             "lens_identified": self.meta.lens_identified.as_ref().map(|(maker, lens)| format!("{maker} {lens}")),
             "focus_m": match self.meta.focus_m {

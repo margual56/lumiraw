@@ -30,7 +30,7 @@ const MARGIN: usize = 16;
 
 /// Poisson–Gaussian noise: at a value `x` (0..1 of the sensor's range), the
 /// variance is `gain · x + floor`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Noise {
     pub gain: f32,
     pub floor: f32,

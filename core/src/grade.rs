@@ -1728,7 +1728,7 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
     }
 
     // Sharpening.
-    let amount = p.sharpen * (1.0 - 0.75 * noise) * render_scale.clamp(0.25, 1.0);
+    let amount = p.sharpen * (1.0 - 0.75 * noise) * output_sharpening(render_scale);
     if s.on("sharpen") && amount > 0.02 {
         let blurred = kit::gaussian_blur(&light_new, sharpen_sigma);
         let floor = 0.004 + 0.02 * noise;
@@ -1747,6 +1747,14 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
 
     kit::to_gamut_in(range, &light_new, &a, &b)
 }
+
+/// How much more a picture is sharpened than the full-size one: reducing it
+/// softens what is left at its finest.
+fn output_sharpening(render_scale: f32) -> f32 {
+    1.0 + (REDUCED_SHARPENING - 1.0) * (1.0 - kit::smoothstep(0.5, 1.0, render_scale))
+}
+
+const REDUCED_SHARPENING: f32 = 1.3;
 
 /// A measured amount, moved by the photographer's -1..1.
 fn with_user(measured: f32, user: f32, ceiling: f32) -> f32 {
@@ -1999,6 +2007,20 @@ mod tests {
         assert_eq!(o.apply(-9.0, -11.0), -9.0, "no frame saw it");
         assert_eq!(Opening::fitting(-3.85, -5.96, -11.0, 0.0).apply(-6.0, -6.0), -6.0);
         assert_eq!(Opening::fitting(-3.0, -4.0, -11.0, 1.0).gain, 0.0, "already open");
+    }
+
+    /// The full-size picture is sharpened as it always was, and a smaller one
+    /// more, without a step between sizes.
+    #[test]
+    fn a_reduced_picture_is_sharpened_more() {
+        assert_eq!(output_sharpening(1.0), 1.0);
+        assert_eq!(output_sharpening(0.2), REDUCED_SHARPENING);
+        let mut last = f32::MAX;
+        for i in 0..=100 {
+            let now = output_sharpening(i as f32 / 100.0);
+            assert!(now <= last && last - now < 0.02 || last == f32::MAX, "a step at {i}");
+            last = now;
+        }
     }
 
     /// Bright blues are turned toward cyan, and nothing else is: the hues stay in

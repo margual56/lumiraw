@@ -986,7 +986,7 @@ const SHOULDER_FITS_PCT: f64 = 99.0;
 const SHOULDER_KNEE: f32 = 0.3;
 /// Where it brings the bright areas to: the filmic curve shows 1 at about
 /// 80 %, which leaves room for the detail riding on them.
-const SHOULDER_TOP: f32 = 0.5;
+const SHOULDER_TOP: f32 = 0.65;
 
 /// The same on an HDR screen: the HDR curve shows 3 at a little over twice
 /// white, short of where it starts to roll off.

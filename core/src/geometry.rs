@@ -116,6 +116,19 @@ pub fn effective_crop(w: usize, h: usize, f: &Framing) -> Option<Rect> {
     None
 }
 
+/// The size of a rectangle of a canvas, in pixels.
+fn size_of(rect: Rect, cw: usize, ch: usize) -> (usize, usize) {
+    (((rect.2 as f64 * cw as f64).round() as usize).max(8),
+     ((rect.3 as f64 * ch as f64).round() as usize).max(8))
+}
+
+/// The long edge of what the framing keeps of a `w` by `h` frame.
+pub fn kept_edge(w: usize, h: usize, f: &Framing) -> usize {
+    let (ch, cw) = canvas_size(w, h, f);
+    let (w, h) = effective_crop(w, h, f).map_or((cw, ch), |rect| size_of(rect, cw, ch));
+    w.max(h)
+}
+
 pub fn apply(img: &Image, f: &Framing, crop: bool) -> Image {
     if f.is_identity() {
         return img.clone();
@@ -130,11 +143,10 @@ pub fn apply(img: &Image, f: &Framing, crop: bool) -> Image {
 
     let (mut x0, mut y0) = (0.0f64, 0.0f64);
     let (mut out_w, mut out_h) = (cw, ch);
-    if let Some((cx, cy, cwf, chf)) = box_ {
-        x0 = cx as f64 * cw as f64;
-        y0 = cy as f64 * ch as f64;
-        out_w = ((cwf as f64 * cw as f64).round() as usize).max(8);
-        out_h = ((chf as f64 * ch as f64).round() as usize).max(8);
+    if let Some(rect) = box_ {
+        x0 = rect.0 as f64 * cw as f64;
+        y0 = rect.1 as f64 * ch as f64;
+        (out_w, out_h) = size_of(rect, cw, ch);
     }
 
     let mut out = Image::new(out_w, out_h);

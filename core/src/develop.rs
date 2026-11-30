@@ -124,6 +124,19 @@ fn region_margin(long: usize) -> usize {
     (long / 17).max(64)
 }
 
+/// The largest picture that is kept, and decided on its own.
+const KEPT_MOST: usize = 4000;
+
+/// Whether a picture of this size is kept to be looked at again. A larger one is
+/// developed as a full-size one is: there is no room for two.
+fn keeps(long_edge: Option<usize>) -> bool {
+    long_edge.is_some_and(|e| e <= KEPT_MOST)
+}
+
+/// How many times larger than the picture asked for the frame a crop is cut from
+/// may be.
+const CROP_ROOM: usize = 3;
+
 impl Development {
     pub fn open(filename: &str, bytes: &[u8], db: Option<&Database>)
                 -> Result<Development, decode::DecodeError> {
@@ -306,7 +319,7 @@ impl Development {
         }
         let src = src.into_owned();
         let marks = marks.map(|mk| grade::Vouched::from_marks(&self.moved(mk, s, crop)));
-        if long_edge.is_some() {
+        if keeps(long_edge) {
             if self.cache.len() > 6 {
                 self.cache.clear();
             }
@@ -360,7 +373,7 @@ impl Development {
                   -> (Image, Report) {
         // A full-size render has no room for a second full-size frame kept
         // for looking around at 100 %.
-        if long_edge.is_none() {
+        if !keeps(long_edge) {
             self.release_region();
         }
         if let Some(g) = self.kept(settings, long_edge, crop) {
@@ -370,7 +383,7 @@ impl Development {
             return (finish(image, settings, window, Range::Sdr, &mut report), report);
         }
         // A full-size render applies what the preview decided.
-        let decided = long_edge.is_none().then(|| self.decide(settings));
+        let decided = (!keeps(long_edge)).then(|| self.decide(settings));
         let key = self.graded_key(settings, long_edge, crop);
         let masks = self.masks_for(settings);
         let mut report = Report::new();
@@ -396,7 +409,7 @@ impl Development {
         }
         // Only previews are kept: a full-size frame is too big to hold twice.
         // The one a full-size frame was decided on stays.
-        if long_edge.is_some() {
+        if keeps(long_edge) {
             self.graded = Some(Graded { key, image: rgb.clone(), report: report.clone(), decided });
         }
         let window = Window::whole(&rgb);
@@ -420,18 +433,19 @@ impl Development {
 
     fn render_in(&mut self, range: Range, settings: &Settings, long_edge: Option<usize>,
                  crop: bool, progress: Option<&mut dyn FnMut(f32, &str)>) -> Image {
-        if long_edge.is_none() {
+        if !keeps(long_edge) {
             self.release_region();
         }
         // What the ordinary picture of this size was given.
-        let decided = match long_edge {
-            None => self.decide(settings),
-            Some(_) => self.decide_at(settings, long_edge, crop),
+        let decided = if keeps(long_edge) {
+            self.decide_at(settings, long_edge, crop)
+        } else {
+            self.decide(settings)
         };
         let key = self.graded_key(settings, long_edge, crop);
         let mut report = Report::new();
         // Only an HDR picture is previewed, and looked at again.
-        let keep = long_edge.is_some() && range == Range::Hdr;
+        let keep = keeps(long_edge) && range == Range::Hdr;
         let rgb = match self.graded_hdr.as_ref().filter(|g| keep && g.key == key) {
             Some(g) => g.image.clone(),
             None => {
@@ -492,7 +506,7 @@ impl Development {
     fn kept(&mut self, settings: &Settings, long_edge: Option<usize>, crop: bool)
             -> Option<&Graded> {
         let key = self.graded_key(settings, long_edge, crop);
-        self.graded.as_ref().filter(|g| long_edge.is_some() && g.key == key)
+        self.graded.as_ref().filter(|g| keeps(long_edge) && g.key == key)
     }
 
     fn graded_key(&mut self, settings: &Settings, long_edge: Option<usize>, crop: bool)
@@ -545,8 +559,8 @@ impl Development {
     }
 
     /// How large to make the frame before framing it, for a picture `long_edge`
-    /// on its long edge once framed. A crop is cut from a frame up to three
-    /// times larger, or a tight one would come out a fraction of the size.
+    /// on its long edge once framed. A crop is cut from a frame up to
+    /// `CROP_ROOM` times larger, or a tight one would come out a fraction of the size.
     fn working_edge(&self, s: &Settings, long_edge: Option<usize>, crop: bool) -> Option<usize> {
         let e = long_edge?;
         let (w, h) = (self.linear.w, self.linear.h);
@@ -557,7 +571,23 @@ impl Development {
         let (canvas_h, canvas_w) = geometry::canvas_size(w, h, &s.framing);
         let kept = (cw * canvas_w as f32).max(ch * canvas_h as f32).max(1.0);
         let wanted = (e as f32 * native as f32 / kept).round() as usize;
-        Some(wanted.clamp(e, 3 * e))
+        // Rounded on the way, the crop of a frame that size may be a pixel or two
+        // off what was asked for.
+        let exact = (wanted.saturating_sub(4)..wanted + 8).min_by_key(|at| {
+            let size = |v: usize| ((v as f64 * *at as f64 / native as f64).round() as usize).max(1);
+            (geometry::kept_edge(size(w), size(h), &s.framing).abs_diff(e), at.abs_diff(wanted))
+        });
+        Some(exact.unwrap_or(wanted).clamp(e, CROP_ROOM * e))
+    }
+
+    /// The `long_edge` to ask for, for a picture to come out at `e` however little
+    /// of the frame the crop keeps, as far as there are pixels for it: for a file,
+    /// which is worth developing more of the frame than `CROP_ROOM` allows.
+    pub fn edge_for(&self, s: &Settings, e: usize) -> usize {
+        let native = self.linear.w.max(self.linear.h);
+        let kept = geometry::kept_edge(self.linear.w, self.linear.h, &s.framing).max(1);
+        let wanted = (e as f64 * native as f64 / kept as f64).ceil() as usize;
+        e.max(wanted.min(native).div_ceil(CROP_ROOM))
     }
 
     /// The blur focus recovery aims at, in pixels of a render whose whole
@@ -1227,6 +1257,24 @@ mod tests {
         let chosen = Settings { lens: "30mm F2.8 DN".into(), ..Settings::default() };
         assert_eq!(found(&mut dev, &chosen), "Someone 30mm F2.8 DN");
         assert_eq!(dev.describe()["lens_choices"].as_array().unwrap().len(), 2);
+    }
+
+    /// A file comes out at the size asked for, whatever is kept of the frame, or at
+    /// all the pixels there are.
+    #[test]
+    fn a_file_is_the_size_asked_for() {
+        let mut dev = Development::from_frame("test", Image::new(600, 400), Meta::default(),
+                                              Vec::new(), None);
+        for (framing, most) in [(json!({}), 600), (json!({"angle": 3.0}), 600),
+                                (json!({"crop": [0.1, 0.2, 0.61, 0.47]}), 366),
+                                (json!({"crop": [0.3, 0.3, 0.2, 0.2]}), 120)] {
+            let s = Settings::from_json(&json!({"framing": framing}));
+            for e in [37, 101, 250, 2000] {
+                let (img, _) = dev.render(&s, Some(dev.edge_for(&s, e)), true, None);
+                let long = img.w.max(img.h);
+                assert!(long == e || (e > long && long.abs_diff(most) < 25), "{framing} {e}: {long}");
+            }
+        }
     }
 
     /// Each toggle reports what its own stage did, not a neighbour's.

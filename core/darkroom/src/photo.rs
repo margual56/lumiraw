@@ -204,6 +204,8 @@ impl Photo {
     /// Develop at export size and encode.
     pub fn export(&mut self, edit: &Edit, export: &Export, mut progress: Progress)
                   -> Result<Exported, String> {
+        let long_edge = export.long_edge.map(|e| self.dev.edge_for(edit, e));
+        let export = &Export { long_edge, ..export.clone() };
         let modified = export.modified.as_deref().filter(|s| !s.is_empty());
         // Refused before the development, not after it.
         match export.space {

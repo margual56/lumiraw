@@ -217,6 +217,12 @@ pub fn tune(preset: &Preset, p: &CaptureProfile) -> Preset {
     // highlights both: the exposure is set for the shadows as for any frame,
     // and the tone map rolls the highlights off under it (`grade::Shoulder`).
     out.keep_highlights = p.bracket_stops > 0.0;
+    // Its shadows are opened too, less so at night, as with `give_back`; and the
+    // contrast curve that would close them again is eased by as much as half.
+    if out.keep_highlights {
+        out.open_shadows = p.scene_ev.map_or(1.0, |ev| kit::smoothstep(2.0, 7.0, ev));
+        out.contrast_amount = preset.contrast_amount * (1.0 - 0.5 * out.open_shadows);
+    }
     // And its colour is judged on what its reference frame saw, as it would
     // have been alone: the white balance reads a frame's brightest pixels for
     // its light, and the highlights a merge brings back, a whole blue sky,

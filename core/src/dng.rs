@@ -96,41 +96,14 @@ pub fn write(img: &Image, meta: &Meta, exif: &[Entry], modified: Option<&str>) -
     let mut out = block(block(0).len() as u32);
     out.reserve_exact(img.d.len() * 2);
     for v in &img.d {
-        out.extend(half(v / most).to_le_bytes());
+        out.extend(crate::stack::to_half(v / most).to_le_bytes());
     }
     out
-}
-
-/// A number as a 16-bit float, rounded to the nearest.
-fn half(v: f32) -> u16 {
-    let sign = ((v.to_bits() >> 16) & 0x8000) as u16;
-    let v = v.abs();
-    sign | if v < 2f32.powi(-14) {
-        // Subnormal: steps of 2^-24.
-        (v * 2f32.powi(24)).round_ties_even() as u16
-    } else if v < 65520.0 {
-        // Rebias the exponent; what is lost of the mantissa rounds, into the
-        // exponent when it has to.
-        let bits = v.to_bits() - ((127 - 15) << 23);
-        let up = (bits & 0x1FFF) + u32::from(bits & 0x2000 != 0) > 0x1000;
-        ((bits >> 13) + u32::from(up)) as u16
-    } else {
-        0x7BFF
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn halves_are_what_they_should_be() {
-        for (v, want) in [(0.0, 0), (1.0, 0x3C00), (0.5, 0x3800), (-2.0, 0xC000), (65504.0, 0x7BFF),
-                          (2f32.powi(-14), 0x0400), (2f32.powi(-24), 1), (0.1, 0x2E66),
-                          (1.0 - 1e-7, 0x3C00), (f32::NAN, 0x7BFF), (6.1e-5, 0x03FF)] {
-            assert_eq!(half(v), want, "{v}");
-        }
-    }
 
     /// A merged frame comes back from its DNG as it was.
     #[test]

@@ -27,7 +27,7 @@ fn main() {
             }
         }
 
-        let d = decode::decode(&bytes).expect("decode");
+        let d = decode::decode(&bytes, None).expect("decode");
         let n = (d.img.w * d.img.h) as f64;
         let mut ch = [0f64; 3];
         for px in d.img.d.chunks_exact(3) {

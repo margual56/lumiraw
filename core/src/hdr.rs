@@ -90,10 +90,6 @@ const ISO_GAIN_MAP: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
 /// base's 92, for an eighth more bytes; past it the bytes grow faster.
 const MAP_QUALITY: u8 = 95;
 
-fn map_quality(base: u8) -> u8 {
-    base.max(MAP_QUALITY)
-}
-
 /// A JPEG any reader shows as the ordinary picture, with a gain map after it
 /// that takes it to the HDR one: Ultra HDR v1, with the same map described
 /// again as ISO 21496-1 has it, which is what Apple's readers look for.
@@ -108,7 +104,7 @@ fn gain_map_jpeg(hdr: Image, base: &[u8], quality: u8, meta: &[Entry], modified:
                            profile)
     };
     let (map, gain) = gain_map(hdr, base);
-    let map = jpeg(&map, map_quality(quality), &[
+    let map = jpeg(&map, quality.max(MAP_QUALITY), &[
         (1, [XMP, gain_xmp(gain).as_bytes()].concat()),
         (2, [ISO_GAIN_MAP, &iso_gain(gain)].concat()),
     ], None)?;
@@ -241,13 +237,6 @@ mod tests {
             for c in 0..3 {
                 assert!((got[c] - want[c]).abs() < 0.01 + 0.01 * want[c], "{got:?} for {want:?}");
             }
-        }
-    }
-
-    #[test]
-    fn the_map_is_never_rougher_than_the_base() {
-        for q in [1, 60, 92, 98, 100] {
-            assert!(map_quality(q) >= q && map_quality(q) >= MAP_QUALITY, "{q}");
         }
     }
 

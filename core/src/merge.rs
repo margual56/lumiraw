@@ -18,7 +18,7 @@ pub struct Frame {
 
 impl Frame {
     pub fn open(name: &str, bytes: &[u8]) -> Result<Frame, decode::DecodeError> {
-        let decoded = decode::decode_with_saturation(bytes, None)?;
+        let decoded = decode::decode(bytes, None)?;
         Ok(Frame { name: name.to_string(), linear: decoded.img, meta: decoded.meta,
                    exif: decode::collect_exif(bytes), saturation: decoded.saturation })
     }
@@ -533,14 +533,13 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
 
     // Where each frame was looking at what the reference was, unless movement
     // is to be let through.
-    let blurred: Option<Vec<Blurred>> = (options.deghost != Some(0.0))
-        .then(|| frames.iter().map(Blurred::of).collect());
+    let agreed = (options.deghost != Some(0.0)).then(|| Blurred::of(&frames[reference]));
 
     for (j, frame) in frames.iter().enumerate() {
         let warp = warps[j];
         let src_px = frame.linear.px();
-        let agrees = blurred.as_ref().filter(|_| j != reference)
-            .map(|b| b[reference].agreement(&b[j], &warp, scale[j], (w, h)));
+        let agrees = agreed.as_ref().filter(|_| j != reference)
+            .map(|b| b.agreement(&Blurred::of(frame), &warp, scale[j], (w, h)));
         for y in 0..h {
             for x in 0..w {
                 let Some((sx, sy)) = warp.source(x, y, w, h) else { continue };
@@ -1196,8 +1195,10 @@ fn fit_turn(found: &[(f32, f32, f32, f32)], w: f32, h: f32) -> (Option<Warp>, Ve
     if all.0.is_none() {
         return all;
     }
-    let some = fit_from(found, agreeing(found), w, h);
-    if some.0.is_some() && kept(&some) > kept(&all) { some } else { all }
+    match agreeing(found).map(|keep| fit_from(found, keep, w, h)) {
+        Some(some) if some.0.is_some() && kept(&some) > kept(&all) => some,
+        _ => all,
+    }
 }
 
 fn fit_from(found: &[(f32, f32, f32, f32)], mut keep: Vec<bool>, w: f32, h: f32)
@@ -1222,13 +1223,13 @@ fn fit_from(found: &[(f32, f32, f32, f32)], mut keep: Vec<bool>, w: f32, h: f32)
     (None, keep)
 }
 
-/// The most tiles that tell the same story: each pair of them is a turn, a
+/// The most tiles that tell the same story, if enough of them do: each pair of them is a turn, a
 /// scale and a shift, and the pair that most of the others go along with has
 /// the best claim. Without this the tiles are all fitted at once, and one wild
 /// one out on its own pulls the fit so far that it is the good ones that look
 /// out of line.
-fn agreeing(found: &[(f32, f32, f32, f32)]) -> Vec<bool> {
-    let mut best: (usize, f32, Vec<bool>) = (0, f32::MAX, vec![true; found.len()]);
+fn agreeing(found: &[(f32, f32, f32, f32)]) -> Option<Vec<bool>> {
+    let mut best: (usize, f32, Vec<bool>) = (0, f32::MAX, Vec::new());
     for (i, a) in found.iter().enumerate() {
         for b in &found[i + 1..] {
             // As complex numbers: `turn` carries a → b where it was to where
@@ -1254,7 +1255,7 @@ fn agreeing(found: &[(f32, f32, f32, f32)]) -> Vec<bool> {
             }
         }
     }
-    if best.0 < MIN_TILES { vec![true; found.len()] } else { best.2 }
+    (best.0 >= MIN_TILES).then_some(best.2)
 }
 
 /// Whether a fitted map is something a hand holding a camera could have done:

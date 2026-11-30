@@ -119,7 +119,7 @@ impl Development {
     pub fn open_with(filename: &str, bytes: &[u8], db: Option<&Database>,
                      denoiser: Option<decode::Denoiser>) -> Result<Development, decode::DecodeError> {
         let asked = denoiser.is_some();
-        let d = decode::decode_with_saturation(bytes, denoiser)?;
+        let d = decode::decode(bytes, denoiser)?;
         let mut dev = Self::from_frame(filename, d.img, d.meta, decode::collect_exif(bytes), db);
         dev.saturation = d.saturation;
         dev.deep_denoise = asked.then_some(d.denoised);
@@ -248,7 +248,7 @@ impl Development {
         // What a merged bracket's frames vouched for, read off its own values
         // before the lens moves them, and then moved with them.
         let preset = profile::tune(&s.preset_obj(), &self.profile);
-        let mut marks = (preset.keep_highlights && preset.bracket_floor > 0.0)
+        let marks = (preset.keep_highlights && preset.bracket_floor > 0.0)
             .then(|| grade::Vouched::marks(&src, preset.bracket_floor));
         if let Some(m) = &self.lens_for(s) {
             if s.on("lens_vignetting") {
@@ -265,9 +265,6 @@ impl Development {
                 let (out, geo) = lensdb::apply_geometry(&src, m, s.on("lens_distortion"),
                                                         s.on("lens_tca"));
                 src = Cow::Owned(out);
-                if let Some(mk) = marks.as_mut() {
-                    *mk = lensdb::apply_geometry(mk, m, s.on("lens_distortion"), s.on("lens_tca")).0;
-                }
                 infos.insert("distortion".into(), geo.clone());
                 infos.insert("chromatic aberration".into(), geo);
             }
@@ -289,12 +286,9 @@ impl Development {
         };
         if !s.framing.is_identity() {
             src = Cow::Owned(geometry::apply(&src, &s.framing, crop));
-            if let Some(mk) = marks.as_mut() {
-                *mk = geometry::apply(mk, &s.framing, crop);
-            }
         }
         let src = src.into_owned();
-        let marks = marks.map(|mk| grade::Vouched::from_marks(&mk));
+        let marks = marks.map(|mk| grade::Vouched::from_marks(&self.moved(mk, s, crop)));
         if long_edge.is_some() {
             if self.cache.len() > 6 {
                 self.cache.clear();
@@ -302,6 +296,21 @@ impl Development {
             self.cache.push((key, src.clone(), eff, infos.clone(), marks.clone()));
         }
         (src, infos, eff, marks)
+    }
+
+    /// Marks of the frame, put through the lens and the framing as `corrected`
+    /// puts the frame itself.
+    fn moved(&self, mut marks: Image, s: &Settings, crop: bool) -> Image {
+        if let Some(m) = &self.lens_for(s) {
+            if s.on("lens_distortion") || s.on("lens_tca") {
+                marks = lensdb::apply_geometry(&marks, m, s.on("lens_distortion"),
+                                               s.on("lens_tca")).0;
+            }
+        }
+        if !s.framing.is_identity() {
+            marks = geometry::apply(&marks, &s.framing, crop);
+        }
+        marks
     }
 
     /// What the sensor of a single raw clipped, for an HDR picture of it: put
@@ -319,16 +328,7 @@ impl Development {
         let size = |v: usize| ((v as f64 * scale).round() as usize).max(1);
         let (w, h) = (size(fw), size(fh));
         let full = crate::merge::fullest(&self.saturation, (fw, fh), (w, h));
-        let mut marks = grade::Vouched::clipped(&full, w, h);
-        if let Some(m) = &self.lens_for(s) {
-            if s.on("lens_distortion") || s.on("lens_tca") {
-                marks = lensdb::apply_geometry(&marks, m, s.on("lens_distortion"),
-                                               s.on("lens_tca")).0;
-            }
-        }
-        if !s.framing.is_identity() {
-            marks = geometry::apply(&marks, &s.framing, crop);
-        }
+        let marks = self.moved(grade::Vouched::clipped(&full, w, h), s, crop);
         Some(grade::Vouched::from_clip(&kit::resize_plane(&marks.plane(2), src.w, src.h)))
     }
 
@@ -420,7 +420,7 @@ impl Development {
         let (src, lens_info, stats_rect, marks) =
             self.corrected(settings, long_edge, crop, &mut progress);
         let marks = marks.or_else(|| {
-            (range == Range::Hdr).then(|| self.clip_marks(settings, long_edge, crop, &src))?
+            if range == Range::Hdr { self.clip_marks(settings, long_edge, crop, &src) } else { None }
         });
         self.report_lens(settings, &lens_info, report);
 

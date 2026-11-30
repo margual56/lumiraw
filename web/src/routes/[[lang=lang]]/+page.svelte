@@ -119,6 +119,11 @@
     // The proof the key was made with travels with each request.
     const proof = proofParam();
     const hdr = previewsHdr();
+    // What will be written in HDR is shown in it, but for the quick frame of a
+    // drag: an HDR one takes longer.
+    const picture = (settings, live = false) => (hdr && !live
+      ? api.renderHdr({ settings, size: 1300 })
+      : api.render({ settings, size: 1300, live, proof }));
     const done = (fn) => { if (mine === token) fn(); };
     app.busy = true;
     app.busyKey = LABELS[step] ?? 'busy.working';
@@ -137,11 +142,7 @@
       } else if ([REFOCUS, EXPOSURE, WB, VIBRANCE, LOCAL, LOOKS].includes(step)
                  && app.preview.key !== key) {
         const live = app.live;
-        // The quick frame of a drag is an ordinary one: an HDR one takes longer.
-        const wide = hdr && !live;
-        const out = wide
-          ? await api.renderHdr({ settings: app.settings, size: 1300 })
-          : await api.render({ settings: app.settings, size: 1300, live, proof });
+        const out = await picture(app.settings, live);
         done(() => {
           // A frame made while dragging is a quick one, and is made again
           // properly once the control is let go.
@@ -155,24 +156,22 @@
       const bare = ungraded(app.settings);
       const bareKey = shownKeyOf(bare);
       if (step === LOOKS && app.ungraded.key !== bareKey) {
-        const out = hdr
-          ? await api.renderHdr({ settings: bare, size: 1300 })
-          : await api.render({ settings: bare, size: 1300, proof });
+        // With no grade it is the picture itself.
+        const out = app.preview.key === bareKey ? app.preview : await picture(bare);
         done(() => { app.ungraded = { key: bareKey, image: out.image }; });
       }
       if (step === COMPARE && app.wipe.key !== key) {
+        // The photograph before any correction is not developed for HDR. The one
+        // after it goes first: the comparison leaves nothing to start it from.
+        const wide = hdr && (app.preview.key === key ? app.preview : await picture(app.settings));
         const out = await api.compare({ settings: app.settings, size: 1300, proof });
-        // The photograph before any correction is not developed for HDR.
-        const wide = hdr && mine === token
-          ? await api.renderHdr({ settings: app.settings, size: 1300 }) : null;
         done(() => {
-          app.wipe = { key, before: out.before, after: wide?.image ?? out.after };
+          app.wipe = { key, before: out.before, after: wide ? wide.image : out.after };
           app.toggles = out.toggles;
         });
       } else if (step === DOWNLOAD && app.output.key !== key) {
-        const out = hdr
-          ? await api.renderHdr({ settings: app.settings, size: 1300 })
-          : await api.render({ settings: app.settings, size: 1300, proof });
+        // The same picture the steps before it show, when they have shown it.
+        const out = app.preview.key === key ? app.preview : await picture(app.settings);
         done(() => {
           app.output = { key, image: out.image };
           app.toggles = out.toggles ?? app.toggles;

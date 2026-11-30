@@ -140,7 +140,7 @@ pub struct Decisions {
     /// to before any shoulder, which each range's is fitted to.
     pub bright: Option<f32>,
     /// How an HDR picture lets go of the compression; see `Release`.
-    pub release: Option<Release>,
+    pub release: Release,
     /// Black and white point, when levels were applied.
     pub levels: Option<(f32, f32)>,
     /// The contrast curve's amount and pivot.
@@ -159,7 +159,7 @@ pub struct Decisions {
 
 impl Default for Decisions {
     fn default() -> Self {
-        Decisions { wb: None, exposure: 1.0, tone: (1.0, 0.0), bright: None, release: None, levels: None,
+        Decisions { wb: None, exposure: 1.0, tone: (1.0, 0.0), bright: None, release: Release { knee: 0.0, gain: 0.0 }, levels: None,
                     contrast: (0.0, 0.5), vibrance: 1.0, air: None, held_back: 0.0,
                     lift: (0.0, 0.0, 0.0) }
     }
@@ -646,11 +646,6 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
 
     // Anchor on the 55th percentile of the base layer, every 4th pixel.
     let mut lift = 0.0;
-    // The brightest large-scale light (log2, before compression) a merged
-    // bracket's shoulder is fitted to.
-    let mut bright = None;
-    // The middle, the bright tenth and the brightest light, for an HDR picture.
-    let mut spread = None;
     let anchor = if frozen {
         d.tone.1
     } else {
@@ -664,8 +659,6 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
         let q = kit::percentiles(&sample, &[(analyze::CRUSH_BUDGET * 100.0) as f64, 55.0, 99.5,
                                             SHOULDER_FITS_PCT, RELEASE_WIDE_PCT]);
         let (low, middle, high) = (q[0], q[1], q[2]);
-        bright = Some(q[3]);
-        spread = Some([middle, q[4], q[3]]);
         let mut anchor = middle;
         // The stops the highlight guard held the exposure back are given back
         // to the middle of the frame here, so a room is not left dark for its
@@ -686,6 +679,14 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
             (anchor, factor) = lift_shadows(low, anchor, high, factor, need);
             lift = (anchor - low) * (1.0 - factor);
         }
+        // Compression keeps the order of the base levels, so the percentile of
+        // the compressed light is the compressed percentile. A merged bracket's
+        // shoulder is fitted to the brightest of it, and an HDR picture's
+        // release to the middle, the bright tenth and the brightest.
+        let squeezed = |v: f32| anchor + (v - anchor) * factor;
+        d.bright = p.keep_highlights.then_some(squeezed(q[3]));
+        let given = if p.keep_highlights { d.lift.0 } else { 0.0 };
+        d.release = Release::fitting([middle, q[4], q[3]].map(|v| squeezed(v) + given), factor);
         anchor
     };
     d.tone = (factor, anchor);
@@ -694,17 +695,7 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
                                  "shadow_lift_ev": round_to(lift, 2),
                                  "held_back_ev": round_to(d.held_back, 2),
                                  "given_back_ev": round_to(given, 2)}));
-    // Compression keeps the order of the base levels, so the percentile of the
-    // compressed light is the compressed percentile.
-    if let Some(b) = bright {
-        d.bright = p.keep_highlights.then_some(anchor + (b - anchor) * factor);
-    }
-    if let Some(levels) = spread {
-        let given = if p.keep_highlights { given } else { 0.0 };
-        let levels = levels.map(|v| anchor + (v - anchor) * factor + given);
-        d.release = Some(Release::fitting(levels, factor));
-    }
-    let release = d.release.unwrap_or(Release { knee: HDR_KNEE.log2(), gain: 1.0 / factor.max(0.1) - 1.0 });
+    let release = d.release;
     let shoulder = d.bright.and_then(|b| match range {
         Range::Sdr => Shoulder::fitting(b, range),
         Range::Hdr => Shoulder::fitting(release.apply(b + given), range),
@@ -716,7 +707,7 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
     };
     report.add("tone mapping", info);
     if factor >= 0.995 && (detail_boost - 1.0).abs() < 1e-3 && given <= 0.0
-        && shoulder.is_none() && held.is_none() {
+        && shoulder.is_none() && held.is_none() && (range == Range::Sdr || release.gain <= 0.0) {
         return factor;
     }
     let ceiling = HeldCeiling::new(range);
@@ -843,11 +834,27 @@ fn curve_hdr(x: f32) -> f32 {
     if x <= HDR_KNEE {
         return curve(x);
     }
-    let knee = curve(HDR_KNEE);
-    let y = knee + filmic_log_slope(HDR_KNEE) * knee / HDR_KNEE * (x - HDR_KNEE);
+    let (knee, slope) = hdr_line();
+    let y = knee + slope * (x - HDR_KNEE);
     let from = HDR_ROLL_OFF * kit::HDR_PEAK;
     let room = kit::HDR_PEAK - from;
     if y <= from { y } else { from + room * (y - from) / (room + y - from) }
+}
+
+/// Where the straight part of the HDR curve starts, and how steep it is.
+#[inline]
+fn hdr_line() -> (f32, f32) {
+    let knee = curve(HDR_KNEE);
+    (knee, filmic_log_slope(HDR_KNEE) * knee / HDR_KNEE)
+}
+
+/// The scene level the HDR curve takes to `y`, in its roll-off.
+fn curve_hdr_inverse(y: f32) -> f32 {
+    let from = HDR_ROLL_OFF * kit::HDR_PEAK;
+    let room = kit::HDR_PEAK - from;
+    let t = (y - from) / room;
+    let (knee, slope) = hdr_line();
+    HDR_KNEE + (from + room * t / (1.0 - t) - knee) / slope
 }
 
 /// The filmic curve, y = x (A x + B) / (C x² + D x + E).
@@ -992,9 +999,9 @@ impl Vouched {
     }
 
     /// The weights of a single raw, once its marks have been through the same.
+    /// It vouches for nothing: `held` and `seen` are empty.
     pub fn from_clip(clip: &Plane) -> Vouched {
-        let n = clip.d.len();
-        Vouched { w: clip.w, held: vec![0; n], seen: vec![0; n],
+        Vouched { w: clip.w, held: Vec::new(), seen: Vec::new(),
                   clip: clip.d.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect() }
     }
 
@@ -1112,15 +1119,7 @@ impl HeldCeiling {
                 let (qa, qb, qc) = (t * c - a, t * d - b, t * e);
                 (-qb - (qb * qb - 4.0 * qa * qc).sqrt()) / (2.0 * qa)
             }
-            Range::Hdr => {
-                // The HDR curve, undone: the roll-off, then the straight part.
-                let from = HDR_ROLL_OFF * kit::HDR_PEAK;
-                let room = kit::HDR_PEAK - from;
-                let t = (HELD_TOP_DISPLAY * kit::HDR_PEAK - from) / room;
-                let knee = curve(HDR_KNEE);
-                let slope = filmic_log_slope(HDR_KNEE) * knee / HDR_KNEE;
-                HDR_KNEE + (from + room * t / (1.0 - t) - knee) / slope
-            }
+            Range::Hdr => curve_hdr_inverse(HELD_TOP_DISPLAY * kit::HDR_PEAK),
         };
         let top = x.log2();
         HeldCeiling { knee: top - HELD_KNEE_STOPS, room: HELD_KNEE_STOPS }
@@ -1752,7 +1751,7 @@ pub fn process(mut img: Image, settings: &Settings, args: ProcessArgs, report: &
 
     step(&mut progress, &mut mark);
     apply_local_tone_map(&mut img, &thumb, settings, &p, long_edge, &mut d, frozen,
-                         vouched.as_ref().map(|v| v.held.as_slice()), range, report);
+                         vouched.as_ref().map(|v| v.held.as_slice()).filter(|h| !h.is_empty()), range, report);
     // Local filters on the light as it will be shown, before the shoulder
     // rolls it off; see `local` for why not earlier.
     crate::local::apply_filters(&mut img, &settings.filters, frame, args.masks);
@@ -1772,7 +1771,7 @@ pub fn process(mut img: Image, settings: &Settings, args: ProcessArgs, report: &
     step(&mut progress, &mut mark);
     let mut out = apply_perceptual(&img, settings, &p, noise, args.sharpen_sigma, args.focus_sigma, args.render_scale, long_edge, &mut d, frozen,
                                report, args.stats_rect, range);
-    if let Some(v) = &vouched {
+    if let Some(v) = vouched.as_ref().filter(|v| !v.held.is_empty()) {
         let (capped, lifted) = v.enforce(&mut out, range);
         report.add("bracket bounds", json!({"capped": capped, "lifted": lifted}));
     }

@@ -575,7 +575,11 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
                 let px = src_px[sy * w + sx];
                 let level = px[0].max(px[1]).max(px[2]);
                 let agree = agreed_at(&agrees, x, y);
-                let here = signal(level) * counts_for(snr[j], snr[reference], agree);
+                // The brightest frame counts however little it saw: nothing saw more,
+                // and to count only its readings over the noise would be to keep
+                // the half of the noise that is light.
+                let seen = if j == brightest { 1.0 } else { signal(level) };
+                let here = seen * counts_for(snr[j], snr[reference], agree);
                 if here > 0.0 {
                     let room = frame.headroom_at(sy * w + sx, px);
                     for c in 0..3 {
@@ -2260,6 +2264,35 @@ mod tests {
         for (px, py) in [(x, y), (x + w - 1e-3, y), (x, y + h - 1e-3), (x + w - 1e-3, y + h - 1e-3)] {
             assert!(inside(px, py), "({px}, {py}) is not covered");
         }
+    }
+
+    /// Deep in the dark, where every frame is in its noise, the merge is as dark as
+    /// the scene and has none of the noise's bright half picked out of it.
+    #[test]
+    fn the_dark_is_not_made_of_the_bright_half_of_the_noise() {
+        let mut frames = bracket((0, 0));
+        let mut seed = 7u32;
+        let mut noise = || {
+            (0..12).map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / 16_777_216.0
+            }).sum::<f32>() - 6.0
+        };
+        for f in frames.iter_mut() {
+            for v in f.linear.d.iter_mut() {
+                *v = 0.0004 + 0.001 * noise();
+            }
+        }
+        let (out, notes) = merge(&frames, Options { align: false, deghost: Some(0.0) }).unwrap();
+        let up = notes.units_stops.exp2();
+        let v: Vec<f32> = out.d.iter().map(|v| v * up).collect();
+        let mean = v.iter().sum::<f32>() / v.len() as f32;
+        let brightest = frames.iter().map(|f| f.exposure()).fold(0.0f32, f32::max);
+        let truth = 0.0004 * frames[notes.reference].exposure() / brightest;
+        let spread = 0.001 * frames[notes.reference].exposure() / brightest;
+        assert!((mean - truth).abs() < 0.5 * spread, "{mean} for {truth}");
+        let far = v.iter().filter(|v| **v > truth + 6.0 * spread).count();
+        assert!(far * 500 < v.len(), "{far} bright specks of {}", v.len());
     }
 
     /// With one sensitivity throughout, a frame is worth the light it was given;

@@ -171,6 +171,13 @@ fn develop_raw(raw: &raw::Raw, meta: Meta, denoiser: Option<Denoiser>) -> Decode
             if let Some(d) = denoiser {
                 denoised = crate::denoise::denoise(&mut cfa_plane, cfa, raw.area, d.net, d.progress);
             }
+            if raw.has_gains() {
+                for (y, row) in cfa_plane.d.chunks_exact_mut(raw.width).enumerate() {
+                    for (x, v) in row.iter_mut().enumerate() {
+                        *v *= raw.gain_at(x, y, 0);
+                    }
+                }
+            }
             for (y, row) in cfa_plane.d.chunks_exact_mut(raw.width).enumerate() {
                 let gains: Vec<f32> = (0..cfa.width).map(|x| wb[cfa.color_at(y, x).min(2)]).collect();
                 // Only the top is clamped. Noise around black is as much
@@ -192,7 +199,8 @@ fn develop_raw(raw: &raw::Raw, meta: Meta, denoiser: Option<Denoiser>) -> Decode
                 for x in 0..w {
                     for c in 0..3 {
                         img.d[(y * w + x) * 3 + c] =
-                            raw.normalised(x0 + x, y0 + y, c).min(1.0) * wb[c];
+                            (raw.normalised(x0 + x, y0 + y, c)
+                                * raw.gain_at(x0 + x, y0 + y, c)).min(1.0) * wb[c];
                     }
                 }
             }

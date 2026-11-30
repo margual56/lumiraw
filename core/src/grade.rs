@@ -1112,6 +1112,50 @@ pub fn filmic_hdr(img: &mut Image, clip: Option<&[u8]>) {
     }
 }
 
+/// Average what the sensor clipped with what it clipped around it, over five
+/// pixels. Where some photosites were full and others not, demosaicing leaves
+/// their lattice, two pixels across, in the place of detail no one recorded;
+/// an ordinary screen's white hides it and an HDR one shows it. Nothing that
+/// was not clipped lends to the average or is changed by it.
+pub fn smooth_clipped(img: &mut Image, clip: &[u8]) {
+    const TAP: [f32; 5] = [1.0, 4.0, 6.0, 4.0, 1.0];
+    let (w, h) = (img.w, img.h);
+    // The rows as they were, from two above.
+    let mut above: std::collections::VecDeque<Vec<[f32; 3]>> = Default::default();
+    for y in 0..h {
+        let here = img.px()[y * w..][..w].to_vec();
+        for x in 0..w {
+            let doubt = clip[y * w + x] as f32 / 255.0;
+            if doubt <= 0.0 {
+                continue;
+            }
+            let (mut sum, mut weight) = ([0f32; 3], 0f32);
+            for (dy, ty) in TAP.iter().enumerate() {
+                let Some(sy) = (y + dy).checked_sub(2).filter(|sy| *sy < h) else { continue };
+                for (dx, tx) in TAP.iter().enumerate() {
+                    let Some(sx) = (x + dx).checked_sub(2).filter(|sx| *sx < w) else { continue };
+                    let k = ty * tx * clip[sy * w + sx] as f32;
+                    let px = if sy < y { above[above.len() - (y - sy)][sx] }
+                             else if sy == y { here[sx] }
+                             else { img.px()[sy * w + sx] };
+                    for c in 0..3 {
+                        sum[c] += k * px[c];
+                    }
+                    weight += k;
+                }
+            }
+            let out = &mut img.px_mut()[y * w + x];
+            for c in 0..3 {
+                out[c] += (sum[c] / weight - out[c]) * doubt;
+            }
+        }
+        above.push_back(here);
+        if above.len() > 2 {
+            above.pop_front();
+        }
+    }
+}
+
 /// `px` with its chroma, for its lightness, brought down to `to`'s, by `share`.
 fn bleached(px: [f32; 3], to: [f32; 3], share: f32) -> [f32; 3] {
     let (l, a, b) = kit::rgb_to_oklab_px(px[0], px[1], px[2]);
@@ -1649,7 +1693,14 @@ pub fn process(mut img: Image, settings: &Settings, args: ProcessArgs, report: &
     step(&mut progress, &mut mark);
     match range {
         Range::Sdr => filmic(&mut img),
-        Range::Hdr => filmic_hdr(&mut img, vouched.as_ref().map(|v| v.clip.as_slice())),
+        Range::Hdr => {
+            let clip = vouched.as_ref().map(|v| v.clip.as_slice());
+            // Reduced, the frame has been averaged already.
+            if let Some(clip) = clip.filter(|_| args.render_scale > 0.5) {
+                smooth_clipped(&mut img, clip);
+            }
+            filmic_hdr(&mut img, clip);
+        }
     }
     step(&mut progress, &mut mark);
     let mut out = apply_perceptual(&img, settings, &p, noise, args.sharpen_sigma, args.focus_sigma, args.render_scale, long_edge, &mut d, frozen,
@@ -1751,6 +1802,26 @@ mod tests {
         assert!(Range::Hdr.primaries(held).iter().all(|v| *v <= kit::HDR_PEAK * HELD_TOP_RGB + 1e-3), "{held:?}");
         assert!(held[0] > held[1] && held[1] > held[2]);
         assert_eq!(free, [kit::HDR_PEAK; 3]);
+    }
+
+    /// A lattice in what was clipped is averaged out, and what was not clipped
+    /// beside it neither changes nor bleeds in.
+    #[test]
+    fn a_lattice_in_a_clipped_highlight_is_averaged_out() {
+        let mut img = Image::new(16, 8);
+        let mut clip = vec![0u8; 16 * 8];
+        for (i, px) in img.px_mut().iter_mut().enumerate() {
+            let (x, y) = (i % 16, i / 16);
+            *px = if x < 8 { [0.1; 3] } else { [if (x + y) % 2 == 0 { 3.0 } else { 2.0 }; 3] };
+            clip[i] = if x < 8 { 0 } else { 255 };
+        }
+        smooth_clipped(&mut img, &clip);
+        for (i, px) in img.px().iter().enumerate() {
+            match i % 16 {
+                x if x < 8 => assert_eq!(*px, [0.1; 3]),
+                _ => assert!((px[0] - 2.5).abs() < 0.11, "{px:?}"),
+            }
+        }
     }
 
     /// A clipped highlight is given no more colour on an HDR screen than an

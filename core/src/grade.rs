@@ -811,6 +811,11 @@ fn unseen_light(p: &Preset, exposure: f32) -> f32 {
     (p.bracket_floor * exposure).max(1e-12).log2() - UNSEEN_STOPS
 }
 
+/// How much of its colour noise an opened shadow has taken out, and the
+/// lightness (Oklab) from and to which it is one.
+const OPENED_CHROMA: f32 = 0.9;
+const OPENED_BELOW: (f32, f32) = (0.3, 0.5);
+
 /// How a merged bracket's shadows are opened on the tone map's large-scale
 /// light, below the middle of the frame: nothing at `knee` (log2), smooth
 /// through it, and further down closer together by `gain`, with the detail
@@ -1553,7 +1558,12 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
         let radius = ((long_edge as f32 / 350.0).round() as usize).max(3);
         let blend = chroma_blend;
         let [fa, fb] = kit::guided_filter_each(&light_new, [&a, &b], radius, 4e-4, 2);
+        // Opened shadows bring their colour noise up with them.
+        let opened = with_user(OPENED_CHROMA, s.denoise, 0.95);
+        let more = (opened - blend).max(0.0) * p.open_shadows;
+        let (dark, light) = OPENED_BELOW;
         for i in 0..n {
+            let blend = blend + more * (1.0 - kit::smoothstep(dark, light, light_new.d[i]));
             a.d[i] = a.d[i] * (1.0 - blend) + fa.d[i] * blend;
             b.d[i] = b.d[i] * (1.0 - blend) + fb.d[i] * blend;
         }

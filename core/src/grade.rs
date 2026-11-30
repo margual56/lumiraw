@@ -1322,7 +1322,7 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
             // top would take it out of the gamut, where the mapping at the end
             // presses it flat: a bright saturated gradient would lose its
             // steps. The lift fades out there; darkening is always kept.
-            let room = 1.0 - kit::smoothstep(0.85, 1.0, px[0].max(px[1]).max(px[2]));
+            let room = 1.0 - kit::smoothstep(0.85, 1.0, px[0].max(px[1]).max(px[2]) / range.peak());
             *v = if curved > *v { *v + (curved - *v) * room } else { curved };
         }
     }

@@ -168,3 +168,25 @@ fn a_merged_bracket_keeps_its_light_past_white() {
     let (a, b) = (mean(&sdr, 0.2, 0.5, 0.8, 0.7), mean(&hdr, 0.2, 0.5, 0.8, 0.7));
     assert!((a[1] / b[1]).log2().abs() < 0.05, "{a:?} became {b:?}");
 }
+
+/// A bright colour goes on getting brighter through white as it did below it:
+/// nothing the ordinary picture does to stay under its own white stalls it.
+#[test]
+fn a_bright_colour_does_not_stall_at_white() {
+    let colours = [[1.0; 3], [1.0, 0.45, 0.08], [0.15, 0.3, 1.0], [1.0, 0.1, 0.08], [0.2, 1.0, 0.15]];
+    let img = scene(600, 300, |x, y, i| match (y * 60.0) as usize {
+        k if k < 5 => colours[k].map(|c| c * grey() * 2f32.powf(x * 5.3)),
+        _ => [grey() * grain(i, 0.3); 3],
+    });
+    let (_, hdr) = both(img, &Settings::default());
+    for (k, colour) in colours.iter().enumerate() {
+        let row = &hdr.px()[(k * 5 + 2) * hdr.w..][..hdr.w];
+        // Stops gained over each tenth of the ramp, from a half of white up.
+        let y = |x: usize| kit::luminance_px(&row[x]).log2();
+        let start = row.iter().position(|p| brightest(p) > 0.5).unwrap();
+        let gains: Vec<f32> = (start..hdr.w - 60).step_by(30).map(|x| y(x + 60) - y(x)).collect();
+        let most = gains.iter().cloned().fold(0.0, f32::max);
+        let least = gains.iter().cloned().fold(9.0, f32::min);
+        assert!(least > 0.35 * most, "{colour:?} stalls: {gains:?}");
+    }
+}

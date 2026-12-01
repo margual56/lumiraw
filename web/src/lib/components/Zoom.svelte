@@ -1,7 +1,7 @@
 <script>
   /** The picture at 100 %: one pixel of the file to one pixel of the screen. */
   import { untrack } from 'svelte';
-  import { app, viewKey, proofParam } from '$lib/state.svelte.js';
+  import { app, dropPiece, shownKey, previewsHdr, proofParam } from '$lib/state.svelte.js';
   import * as api from '$lib/api.js';
   import { t } from '$lib/i18n.svelte.js';
   import { errorText } from '$lib/format.js';
@@ -22,11 +22,14 @@
   let drag = null;
 
   const piece = $derived(app.full);
-  const current = $derived(piece.key === viewKey());
+  // A bitmap drawn in the canvas, or an HDR picture over it: a canvas would lose
+  // everything past white.
+  const have = $derived(!!(piece.bitmap || piece.image));
+  const current = $derived(piece.key === shownKey());
   // Whether what is on screen is all the piece: dragged past its edge, part
   // of the view is the enlarged preview until the next one arrives.
   const whole = $derived.by(() => {
-    centre; size; piece.bitmap;
+    centre; size; have;
     return covered();
   });
 
@@ -64,7 +67,7 @@
   /** Whether the piece we have covers the view. */
   function covered() {
     const v = view();
-    if (!v || !piece.bitmap) return false;
+    if (!v || !have) return false;
     return v[0] >= piece.x && v[1] >= piece.y
       && v[0] + v[2] <= piece.x + piece.width && v[1] + v[3] <= piece.y + piece.height;
   }
@@ -74,19 +77,19 @@
     if (loading) return;
     const [cw, ch] = viewSize();
     if (!cw || !ch) return;
-    const key = viewKey();
+    const key = shownKey();
     loading = true;
     error = '';
     try {
-      const out = await api.renderRegion({
+      const out = await (previewsHdr() ? api.renderRegionHdr : api.renderRegion)({
         settings: $state.snapshot(app.settings),
         centre: [...centre],
         width: Math.min(Math.round(cw * SLACK), MOST),
         height: Math.min(Math.round(ch * SLACK), MOST),
         proof: proofParam(),
       });
-      app.full.bitmap?.close();
-      app.full = { key, bitmap: out.bitmap, x: out.x, y: out.y, width: out.width,
+      dropPiece();
+      app.full = { key, bitmap: out.bitmap ?? null, image: out.image ?? '', x: out.x, y: out.y, width: out.width,
                    height: out.height, fullWidth: out.full_width, fullHeight: out.full_height };
     } catch (err) {
       error = errorText(err);
@@ -94,13 +97,13 @@
       loading = false;
     }
     // Whatever moved or changed while that one was being developed.
-    if (!error && (viewKey() !== app.full.key || !covered())) develop();
+    if (!error && (shownKey() !== app.full.key || !covered())) develop();
   }
 
   // A new piece once the settings have held still for a moment: a slider on
   // its way somewhere should not start one per position.
   $effect(() => {
-    const key = viewKey();
+    const key = shownKey();
     if (piece.key === key) return;
     const timer = setTimeout(develop, 500);
     return () => clearTimeout(timer);
@@ -116,10 +119,19 @@
 
   // Closing lets the module drop the full-size frame it keeps for this.
   $effect(() => () => {
-    app.full.bitmap?.close();
-    app.full = { key: null, bitmap: null, x: 0, y: 0, width: 0, height: 0,
-                 fullWidth: 0, fullHeight: 0 };
+    dropPiece();
     api.releaseRegion().catch(() => {});
+  });
+
+  /** Where the HDR piece goes over the canvas, in CSS pixels. */
+  const place = $derived.by(() => {
+    size;
+    const v = view();
+    if (!v || !piece.image) return null;
+    const [cw, ch] = viewSize();
+    const dpr = window.devicePixelRatio || 1;
+    return [(cw - v[2]) / 2 + piece.x - v[0], (ch - v[3]) / 2 + piece.y - v[1],
+            piece.width, piece.height].map((p) => p / dpr);
   });
 
   function draw() {
@@ -196,16 +208,24 @@
           onpointerdown={down} onpointermove={move}
           onpointerup={() => (drag = null)} onpointercancel={() => (drag = null)}
           ondblclick={() => onclose?.()}></canvas>
+  {#if place}
+    <img src={piece.image} alt="" draggable="false" style:left={`${place[0]}px`}
+         style:top={`${place[1]}px`} style:width={`${place[2]}px`} style:height={`${place[3]}px`} />
+  {/if}
   <p class="state">
     {#if error}{error}
-    {:else if !piece.bitmap}{t('zoom.developing')}
+    {:else if !have}{t('zoom.developing')}
     {:else if loading || !current || !whole}{t('zoom.updating')}
     {:else}{t('zoom.actual', { w: piece.fullWidth, h: piece.fullHeight })}{/if}
   </p>
 </div>
 
 <style lang="scss">
-  .zoom { position: absolute; inset: 0; background: #000; }
+  .zoom { position: absolute; inset: 0; background: #000; overflow: hidden; }
+  img {
+    position: absolute; max-width: none; image-rendering: pixelated; pointer-events: none;
+    user-select: none;
+  }
   canvas { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none;
            &:active { cursor: grabbing; } }
   .state {

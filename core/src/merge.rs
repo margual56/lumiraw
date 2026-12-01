@@ -265,6 +265,9 @@ pub struct Notes {
     /// Fraction of the frame no exposure captured well: blown in the darkest
     /// frame, or lost in the noise of the brightest.
     pub uncovered: f32,
+    /// The part of the frame every frame covers, in fractions of it and in its
+    /// shape, when that is short of the whole by enough to show at the edges.
+    pub covered: Option<crate::geometry::Rect>,
     pub range_stops: f32,
     /// How many stops below the reference frame's light the merged frame is
     /// expressed in: it is in the darkest frame's, so a value at 1 was clipped
@@ -522,11 +525,17 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
         }
     }
     notes.warps = warps.clone();
+    notes.covered = covered(&warps, w, h);
 
     // A frame given more light is a better measurement of the same radiance,
-    // and not by a little.
-    let brightest = scale.iter().cloned().fold(f32::MAX, f32::min);
-    let snr: Vec<f32> = scale.iter().map(|s| brightest / s).collect();
+    // and not by a little. Gain is not light, but it lifts the light over the
+    // noise the sensor is read with.
+    let brightest = (0..frames.len()).min_by(|a, b| scale[*a].total_cmp(&scale[*b])).unwrap_or(0);
+    let snr: Vec<f32> = (0..frames.len()).map(|j| {
+        let given = scale[brightest] / scale[j];
+        let iso = |j: usize| frames[j].meta.iso.max(1.0);
+        worth(given, iso(brightest) / iso(j))
+    }).collect();
 
     let n = w * h;
     let mut sum = vec![0f32; n * 3];
@@ -566,7 +575,11 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
                 let px = src_px[sy * w + sx];
                 let level = px[0].max(px[1]).max(px[2]);
                 let agree = agreed_at(&agrees, x, y);
-                let here = signal(level) * counts_for(snr[j], snr[reference], agree);
+                // The brightest frame counts however little it saw: nothing saw more,
+                // and to count only its readings over the noise would be to keep
+                // the half of the noise that is light.
+                let seen = if j == brightest { 1.0 } else { signal(level) };
+                let here = seen * counts_for(snr[j], snr[reference], agree);
                 if here > 0.0 {
                     let room = frame.headroom_at(sy * w + sx, px);
                     for c in 0..3 {
@@ -739,6 +752,61 @@ fn visit(frames: &[Frame], shifts: &[(i32, i32)], reference: usize, scale: &[f32
             look((y * w + x) * 3, level, [px[0] * s, px[1] * s, px[2] * s]);
         }
     }
+}
+
+/// How much of a side may be uncovered before it is worth cropping, and the most
+/// worth cropping for it: past that the frames hardly overlap.
+const UNCOVERED_LEAST: f32 = 0.002;
+const UNCOVERED_MOST: f32 = 0.12;
+
+/// The largest part of a `w` by `h` frame, in its shape, that every warp covers.
+fn covered(warps: &[Warp], w: usize, h: usize) -> Option<crate::geometry::Rect> {
+    let seen = |x: usize, y: usize| warps.iter().all(|m| m.source(x, y, w, h).is_some());
+    // Left, top, right, bottom: each side taken in until all along it is seen.
+    let (mut l, mut t, mut r, mut b) = (0usize, 0usize, w, h);
+    let (step_x, step_y) = ((w / 600).max(1), (h / 400).max(1));
+    let most = |size: usize| (size as f32 * UNCOVERED_MOST) as usize;
+    loop {
+        let ys = || (t..b).step_by(step_y).chain([b - 1]);
+        let xs = || (l..r).step_by(step_x).chain([r - 1]);
+        // The worst side first: a corner is missing from two, and one may do.
+        let missing = [ys().filter(|y| !seen(l, *y)).count() * w,
+                       xs().filter(|x| !seen(*x, t)).count() * h,
+                       ys().filter(|y| !seen(r - 1, *y)).count() * w,
+                       xs().filter(|x| !seen(*x, b - 1)).count() * h];
+        if missing == [0; 4] {
+            break;
+        }
+        match (0..4).max_by_key(|k| missing[*k]).unwrap_or(0) {
+            0 => l += 1 + w / 3000,
+            1 => t += 1 + h / 3000,
+            2 => r -= 1 + w / 3000,
+            _ => b -= 1 + h / 3000,
+        }
+        if l > most(w) || w - r > most(w) || t > most(h) || h - b > most(h) {
+            return None;
+        }
+    }
+    let gone = |v: usize, size: usize| v as f32 / size as f32;
+    if [gone(l, w), gone(t, h), gone(w - r, w), gone(h - b, h)].iter().all(|g| *g < UNCOVERED_LEAST) {
+        return None;
+    }
+    // In the frame's own shape, in the middle of that.
+    let (x, y) = (gone(l, w), gone(t, h));
+    let (rw, rh) = (gone(r - l, w), gone(b - t, h));
+    let k = rw.min(rh);
+    Some((x + 0.5 * (rw - k), y + 0.5 * (rh - k), k, k))
+}
+
+/// How much of a deep shadow's noise is the sensor's being read, against the
+/// light's own, in the brightest frame.
+const READ_SHARE: f32 = 0.08;
+
+/// What a frame is worth against the brightest, given `exposure` times its
+/// exposure, `gain` times of it as light rather than as gain: the inverse of its
+/// noise in a deep shadow.
+fn worth(exposure: f32, gain: f32) -> f32 {
+    exposure * ((1.0 + READ_SHARE) / (1.0 / gain + READ_SHARE))
 }
 
 /// What a frame worth `own` counts for where it agrees with the reference, worth
@@ -1943,7 +2011,7 @@ mod tests {
         let (preview, _) = dev.render(&settings, Some(128), true, None);
         assert_eq!((preview.w, preview.h), (darkest.w, darkest.h));
         check(&preview, 0, 0);
-        let piece = dev.render_region(&settings, (0.6, 0.5), (48, 40), None);
+        let piece = dev.render_region(&settings, (0.6, 0.5), (48, 40), kit::Range::Sdr, None);
         check(&piece.image, piece.x, piece.y);
     }
 
@@ -2176,6 +2244,65 @@ mod tests {
                 "the merge decided to remove nothing without saying so");
         assert_eq!(notes.ghosted, 0.0, "the merge was substituted into on a static scene");
         assert_eq!(notes.deghost_used, 0.0);
+    }
+
+    /// What frames that moved cover between them, in the frame's shape; nothing to
+    /// crop where they hardly moved, nor where they hardly overlap.
+    #[test]
+    fn the_edges_not_every_frame_covers_are_found() {
+        let of = |dx, dy| covered(&[Warp::IDENTITY, Warp::shift((dx, dy))], 6000, 4000);
+        assert_eq!(of(0, 0), None);
+        assert_eq!(of(6, 4), None, "a hair");
+        assert_eq!(of(3000, 0), None, "half the frame");
+        let (x, y, w, h) = of(-200, 80).unwrap();
+        assert_eq!(w, h, "the frame's own shape");
+        assert!(w > 0.95 && w <= 1.0 - 200.0 / 6000.0 + 1e-3);
+        let inside = |px: f32, py: f32| Warp::shift((-200, 80))
+            .source((px * 6000.0) as usize, (py * 4000.0) as usize, 6000, 4000).is_some();
+        for (px, py) in [(x, y), (x + w - 1e-3, y), (x, y + h - 1e-3), (x + w - 1e-3, y + h - 1e-3)] {
+            assert!(inside(px, py), "({px}, {py}) is not covered");
+        }
+    }
+
+    /// Deep in the dark, where every frame is in its noise, the merge is as dark as
+    /// the scene and has none of the noise's bright half picked out of it.
+    #[test]
+    fn the_dark_is_not_made_of_the_bright_half_of_the_noise() {
+        let mut frames = bracket((0, 0));
+        let mut seed = 7u32;
+        let mut noise = || {
+            (0..12).map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / 16_777_216.0
+            }).sum::<f32>() - 6.0
+        };
+        for f in frames.iter_mut() {
+            for v in f.linear.d.iter_mut() {
+                *v = 0.0004 + 0.001 * noise();
+            }
+        }
+        let (out, notes) = merge(&frames, Options { align: false, deghost: Some(0.0) }).unwrap();
+        let up = notes.units_stops.exp2();
+        let v: Vec<f32> = out.d.iter().map(|v| v * up).collect();
+        let mean = v.iter().sum::<f32>() / v.len() as f32;
+        let brightest = frames.iter().map(|f| f.exposure()).fold(0.0f32, f32::max);
+        let truth = 0.0004 * frames[notes.reference].exposure() / brightest;
+        let spread = 0.001 * frames[notes.reference].exposure() / brightest;
+        assert!((mean - truth).abs() < 0.5 * spread, "{mean} for {truth}");
+        let far = v.iter().filter(|v| **v > truth + 6.0 * spread).count();
+        assert!(far * 500 < v.len(), "{far} bright specks of {}", v.len());
+    }
+
+    /// With one sensitivity throughout, a frame is worth the light it was given;
+    /// with more of it and no more light, worth more only for its readout.
+    #[test]
+    fn gain_is_not_light() {
+        for stops in [-6.0f32, -2.0, 0.0] {
+            let e = stops.exp2();
+            assert_eq!(worth(e, 1.0), e);
+        }
+        let (low, high) = (worth(0.0625, 4.0), worth(0.25, 1.0));
+        assert!(low > 0.1 && low < high && high <= 0.25 + 1e-6, "{low} {high}");
     }
 
     /// A doubted frame never outvotes the reference, however much more light it

@@ -350,10 +350,30 @@ pub extern "C" fn ar_render_region(settings_ptr: *const u8, settings_len: usize,
             if let Err(why) = proof(&PIXELS, proof_at(proof_ptr, proof_len)) {
                 return set_error(&why, "bad_profile");
             }
-            set_json(json!({"x": r.x, "y": r.y, "width": r.image.w, "height": r.image.h,
-                            "full_width": r.full_w, "full_height": r.full_h}));
+            set_json(r.place());
             0
         }
+        None => set_error("no image open", "no_session"),
+    }
+}
+
+/// The same for an HDR screen: a gain map JPEG, in the bytes buffer.
+#[no_mangle]
+pub extern "C" fn ar_render_region_hdr(settings_ptr: *const u8, settings_len: usize, cx: f32,
+                                       cy: f32, w: i32, h: i32) -> i32 {
+    let edit = edit_at(settings_ptr, settings_len);
+    let out = with_photo(|photo| {
+        let mut cb = |f: f32, code: &str| progress(f, code);
+        photo.develop_region_hdr(&edit, (cx, cy), (w.max(1) as usize, h.max(1) as usize),
+                                 Some(&mut cb))
+    });
+    match out {
+        Some(Ok((place, bytes))) => {
+            set_json(place);
+            BYTES.with(|b| *b.borrow_mut() = bytes);
+            0
+        }
+        Some(Err(why)) => set_error(&why, "encode"),
         None => set_error("no image open", "no_session"),
     }
 }
@@ -441,7 +461,7 @@ pub extern "C" fn ar_compare(settings_ptr: *const u8, settings_len: usize, long_
 /// Export: the file in the bytes buffer, or, for WebP, the picture in the pixel
 /// buffer and its EXIF block in the bytes buffer for the worker to splice in
 /// after the browser encodes it. `space` is a `ColourSpace` code: `srgb`, or
-/// `cmyk:perceptual` / `cmyk:relative` through the printer's profile; or `hdr`,
+/// `cmyk:perceptual` / `cmyk:relative` through the printer's profile; `p3`; or `hdr`,
 /// for an HDR screen.
 #[no_mangle]
 pub extern "C" fn ar_export(settings_ptr: *const u8, settings_len: usize,

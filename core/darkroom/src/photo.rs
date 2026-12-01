@@ -4,6 +4,7 @@ use crate::{Edit, Image, Progress, Report};
 use lumiraw_core::develop::Development;
 use lumiraw_core::geometry::Rect;
 use lumiraw_core::{hdr, output};
+use kit::Range;
 use serde_json::Value;
 
 /// How big a development should be.
@@ -43,17 +44,20 @@ pub enum ColourSpace {
     Srgb,
     /// Through the printer's profile (see `colour`), with this intent.
     Cmyk(crate::Intent),
+    /// Display P3 (not WebP).
+    P3,
     /// For an HDR screen (JPEG, 16-bit PNG and TIFF only).
     Hdr,
 }
 
 impl ColourSpace {
-    /// `srgb`, `hdr`, or `cmyk:` and an intent (`cmyk:relative`); CMYK without an
+    /// `srgb`, `p3`, `hdr`, or `cmyk:` and an intent (`cmyk:relative`); CMYK without an
     /// intent is perceptual, and anything else is sRGB.
     pub fn from_code(code: &str) -> ColourSpace {
         match code.split_once(':').map_or((code, ""), |(s, i)| (s, i)) {
             ("cmyk", intent) => ColourSpace::Cmyk(
                 crate::Intent::from_id(intent).unwrap_or(crate::Intent::Perceptual)),
+            ("p3", _) => ColourSpace::P3,
             ("hdr", _) => ColourSpace::Hdr,
             _ => ColourSpace::Srgb,
         }
@@ -159,7 +163,19 @@ impl Photo {
     /// A piece of the picture at full size, for looking at 100 %.
     pub fn develop_region(&mut self, edit: &Edit, centre: (f32, f32), size: (usize, usize),
                           progress: Progress) -> crate::Region {
-        self.dev.render_region(edit, centre, size, progress)
+        self.dev.render_region(edit, centre, size, Range::Sdr, progress)
+    }
+
+    /// The same for an HDR screen: the piece, and it as a JPEG with a gain map.
+    pub fn develop_region_hdr(&mut self, edit: &Edit, centre: (f32, f32), size: (usize, usize),
+                              progress: Progress) -> Result<(Value, Vec<u8>), String> {
+        let region = self.dev.render_region(edit, centre, size, Range::Sdr, progress);
+        let place = region.place();
+        // Kept in 8 bits while the other is developed, as in an export.
+        let base = hdr::base8(&region.image);
+        drop(region);
+        let wide = self.dev.render_region(edit, centre, size, Range::Hdr, None).image;
+        Ok((place, hdr::save(wide, Some(&base), "jpeg", 95, &[], None)?))
     }
 
     /// Let go of the full-size frame `develop_region` keeps between calls.
@@ -192,6 +208,7 @@ impl Photo {
         // Refused before the development, not after it.
         match export.space {
             ColourSpace::Srgb => {}
+            ColourSpace::P3 => output::check_space(&export.format, output::Space::P3)?,
             ColourSpace::Cmyk(intent) => crate::colour::with_profile(|p| {
                 output::check_space(&export.format, output::Space::Cmyk(p, intent))
             })?,
@@ -210,7 +227,10 @@ impl Photo {
                 Some(b) => Some(&mut **b),
                 None => None,
             };
-            self.dev.render(edit, export.long_edge, true, inner).0
+            match export.space {
+                ColourSpace::P3 => self.dev.render_wide(edit, export.long_edge, true, inner),
+                _ => self.dev.render(edit, export.long_edge, true, inner).0,
+            }
         };
         let (width, height) = (image.w, image.h);
         let captured = self.captured();
@@ -223,15 +243,16 @@ impl Photo {
             Encoded::Canvas { image, exif }
         } else {
             let (fmt, quality) = (&export.format, export.quality.clamp(1, 100));
+            let save = |space: output::Space| {
+                output::save_in(&image, fmt, quality, meta, modified, space)
+            };
             let bytes = match export.space {
                 ColourSpace::Hdr => unreachable!("returned above"),
-                ColourSpace::Srgb => {
-                    output::save_in(&image, fmt, quality, meta, modified, output::Space::Srgb)?
+                ColourSpace::Srgb => save(output::Space::Srgb)?,
+                ColourSpace::P3 => save(output::Space::P3)?,
+                ColourSpace::Cmyk(intent) => {
+                    crate::colour::with_profile(|p| save(output::Space::Cmyk(p, intent)))?
                 }
-                ColourSpace::Cmyk(intent) => crate::colour::with_profile(|profile| {
-                    let space = output::Space::Cmyk(profile, intent);
-                    output::save_in(&image, fmt, quality, meta, modified, space)
-                })?,
             };
             file(&export.format, bytes)
         };
@@ -259,7 +280,7 @@ impl Photo {
         let (base, report) = jpeg.then(|| {
             let mut cb = |f: f32, code: &str| part(0.0, half, f, code);
             let (image, report) = self.dev.render(edit, export.long_edge, true, Some(&mut cb));
-            (hdr::base8(image), report)
+            (hdr::base8(&image), report)
         }).unzip();
         let image = {
             let mut cb = |f: f32, code: &str| part(half, 0.84, f, code);

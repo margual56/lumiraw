@@ -100,11 +100,11 @@ pub fn exposure(bytes: &[u8]) -> serde_json::Value {
                        "captured_s": m.captured_s})
 }
 
-/// The export formats, for a picker: `{id, label, ext, mime, cmyk, hdr}` each.
+/// The export formats, for a picker: `{id, label, ext, mime, p3, cmyk, hdr}` each.
 pub fn formats() -> serde_json::Value {
     serde_json::json!(lumiraw_core::output::FORMATS.iter()
         .map(|f| serde_json::json!({"id": f.id, "label": f.label, "ext": f.ext, "mime": f.mime,
-                                 "cmyk": f.cmyk, "hdr": f.hdr}))
+                                 "p3": f.p3, "cmyk": f.cmyk, "hdr": f.hdr}))
         .collect::<Vec<_>>())
 }
 

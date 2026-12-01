@@ -16,9 +16,8 @@ pub fn check(fmt: &str) -> Result<(), String> {
 
 /// An ordinary picture as a gain map JPEG's base: 8 bits a channel, Display P3,
 /// so that the gain can take its colours outside sRGB.
-pub fn base8(mut img: Image) -> Vec<u8> {
-    kit::SRGB_TO_P3.apply_to(&mut img.d);
-    output::encode8(&img, true)
+pub fn base8(img: &Image) -> Vec<u8> {
+    output::encode8(img, output::Space::P3)
 }
 
 /// Encode an HDR picture. `base` is the ordinary picture of the same size, as
@@ -225,7 +224,7 @@ mod tests {
     #[test]
     fn the_map_rebuilds_the_hdr_picture_from_the_base() {
         let (sdr, hdr) = ramp();
-        let base = base8(sdr.clone());
+        let base = base8(&sdr);
         let (map, gain) = gain_map(hdr.clone(), &base);
         let top = kit::SRGB_TO_P3.apply([3.0, 2.4, 1.5])[0];
         assert!((gain.headroom - top.log2()).abs() < 1e-3, "{gain:?}");
@@ -241,15 +240,15 @@ mod tests {
     #[test]
     fn a_picture_that_goes_nowhere_still_has_a_map() {
         let img = Image::filled(8, 8, [0.2; 3]);
-        assert!(save(img.clone(), Some(&base8(img.clone())), "jpeg", 92, &[], None).is_ok());
-        let (_, g) = gain_map(img.clone(), &base8(img.clone()));
+        assert!(save(img.clone(), Some(&base8(&img)), "jpeg", 92, &[], None).is_ok());
+        let (_, g) = gain_map(img.clone(), &base8(&img));
         assert!(g.max > g.min && g.headroom > 0.0, "{g:?}");
     }
 
     #[test]
     fn the_index_the_container_and_the_map_agree() {
         let (sdr, hdr) = ramp();
-        let bytes = save(hdr, Some(&base8(sdr.clone())), "jpeg", 92, &[], None).unwrap();
+        let bytes = save(hdr, Some(&base8(&sdr)), "jpeg", 92, &[], None).unwrap();
         let at = segment(&bytes, 2, b"MPF\0").unwrap();
         let word = |i: usize| u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
         let entries = at + 4 + 50;

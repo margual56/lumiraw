@@ -31,6 +31,8 @@ pub struct Meta {
     /// How far away the lens was focused, in metres; zero when the file does
     /// not say, infinite at infinity.
     pub focus_m: f32,
+    /// Whether the file's own gain maps have evened the lens's shading already.
+    pub shading_evened: bool,
     /// How many stops of exposure a merged frame was put together from; zero
     /// for a frame straight from the camera.
     pub bracket_stops: f32,
@@ -75,6 +77,7 @@ pub fn decode(bytes: &[u8], denoiser: Option<Denoiser>) -> Result<Decoded, Decod
     meta.lens_identified = identified_lens(bytes)
         .filter(|(_, lens)| !crate::lensdb::specs_differ(lens, &meta.lens_model));
     meta.focus_m = sony_focus_distance(bytes, &meta);
+    meta.shading_evened = raw.evens_shading();
     Ok(develop_raw(&raw, meta, denoiser))
 }
 
@@ -166,11 +169,13 @@ fn develop_raw(raw: &raw::Raw, meta: Meta, denoiser: Option<Denoiser>) -> Decode
     let mut cam = match &raw.layout {
         raw::Layout::Mosaic(cfa) => {
             let mut cfa_plane = raw.normalised_mosaic(cfa);
+            mend_hot(&mut cfa_plane, cfa);
             // Before white balance: the network was trained on the sensor's
             // own noise, with no channel scaled yet.
             if let Some(d) = denoiser {
                 denoised = crate::denoise::denoise(&mut cfa_plane, cfa, raw.area, d.net, d.progress);
             }
+            raw.even_out(&mut cfa_plane);
             for (y, row) in cfa_plane.d.chunks_exact_mut(raw.width).enumerate() {
                 let gains: Vec<f32> = (0..cfa.width).map(|x| wb[cfa.color_at(y, x).min(2)]).collect();
                 // Only the top is clamped. Noise around black is as much
@@ -192,7 +197,8 @@ fn develop_raw(raw: &raw::Raw, meta: Meta, denoiser: Option<Denoiser>) -> Decode
                 for x in 0..w {
                     for c in 0..3 {
                         img.d[(y * w + x) * 3 + c] =
-                            raw.normalised(x0 + x, y0 + y, c).min(1.0) * wb[c];
+                            (raw.normalised(x0 + x, y0 + y, c)
+                                * raw.gain_at(x0 + x, y0 + y, c)).min(1.0) * wb[c];
                     }
                 }
             }
@@ -688,71 +694,215 @@ pub fn demosaic_pattern(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usi
     out
 }
 
-/// Gradient-corrected bilinear interpolation (Malvar, He & Cutler 2004).
-pub fn demosaic(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usize,
-                h: usize) -> Image {
-    // The colour at each phase of the 2x2 quad, and whether a green site has
-    // red beside it (which decides its two asymmetric kernels).
-    let phase: [[(usize, bool); 2]; 2] = std::array::from_fn(|py| std::array::from_fn(|px| {
-        let (y, x) = (y0 + py, x0 + px);
-        (pattern.color_at(y, x), pattern.color_at(y, x + 1) == 0)
-    }));
-    let clamped = |x: i64, y: i64| -> f32 {
-        let xx = (x0 as i64 + x).clamp(0, cfa.w as i64 - 1) as usize;
-        let yy = (y0 as i64 + y).clamp(0, cfa.h as i64 - 1) as usize;
-        cfa.d[yy * cfa.w + xx]
-    };
-    // Where every read two sites out stays on the sensor.
-    let inside_x = 2usize.saturating_sub(x0)..(cfa.w.saturating_sub(x0 + 2)).min(w);
-    let inside_y = 2usize.saturating_sub(y0)..(cfa.h.saturating_sub(y0 + 2)).min(h);
+/// A hot photosite reads this many times its surroundings, plus this much.
+const HOT_TIMES: f32 = 3.0;
+const HOT_OVER: f32 = 0.004;
 
+/// Put the middle of its own colour's neighbours in place of every hot photosite
+/// of a Bayer mosaic: one that stands out alone from those of its colour and from
+/// the other colours beside it, which a star's light reaches too. How many.
+fn mend_hot(cfa: &mut Plane, pattern: &CFA) -> usize {
+    let (w, h) = (cfa.w, cfa.h);
+    if pattern.width != 2 || pattern.height != 2 || w < 5 {
+        return 0;
+    }
+    let mut found = Vec::new();
+    // Whether each place of a row stands out from the four beside it: a cheap test
+    // that rules nearly all of them out.
+    let n = w - 4;
+    let mut alone = vec![0u32; n];
+    for y in 2..h.saturating_sub(2) {
+        let i = y * w + 2;
+        let at = |i: usize| &cfa.d[i..][..n];
+        let (here, left, right, up, down) = (at(i), at(i - 1), at(i + 1), at(i - w), at(i + w));
+        for x in 0..n {
+            let most = (here[x] - HOT_OVER) / HOT_TIMES;
+            alone[x] = u32::from((here[x] > HOT_OVER) & (left[x] < most) & (right[x] < most)
+                                 & (up[x] < most) & (down[x] < most));
+        }
+        for (k, some) in alone.chunks(64).enumerate() {
+            if some.iter().fold(0, |a, b| a | b) == 0 {
+                continue;
+            }
+            for (x, _) in some.iter().enumerate().filter(|(_, s)| **s != 0) {
+                let i = i + 64 * k + x;
+                let most = (cfa.d[i] - HOT_OVER) / HOT_TIMES;
+                let corners = [i - w - 1, i - w + 1, i + w - 1, i + w + 1];
+                let own = [i - 2, i + 2, i - 2 * w, i + 2 * w,
+                           i - 2 * w - 2, i - 2 * w + 2, i + 2 * w - 2, i + 2 * w + 2];
+                if corners.iter().chain(&own).all(|k| cfa.d[*k] < most) {
+                    found.push((i, kit::median(&own.map(|k| cfa.d[k]))));
+                }
+            }
+        }
+    }
+    for (i, v) in &found {
+        cfa.d[*i] = *v;
+    }
+    found.len()
+}
+
+/// Added to the sensor's values before their square root, which a Bayer mosaic is
+/// demosaiced in: noise around black stays clear of where it is steep.
+const ROOT_FROM: f32 = 0.02;
+/// How many rows are demosaiced at a time, and how far around them is read.
+const STRIP: usize = 64;
+const REACH: usize = 6;
+
+/// A Bayer mosaic to a picture. Green goes where it is missing along the rows or
+/// along the columns, whichever its difference from the other colour changes
+/// less along, and red and blue by their differences from it; in square roots,
+/// where an edge is as far from the bright side as from the dark one.
+pub fn demosaic(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usize, h: usize) -> Image {
+    // Past the sensor's edge it is mirrored, which keeps the colours in step.
+    let (bw, reach) = (w + 2 * REACH, REACH as isize);
+    let columns: Vec<usize> = (0..bw).map(|x| kit::reflect((x0 + x) as isize - reach, cfa.w)).collect();
     let mut out = Image::new(w, h);
-    for y in 0..h {
-        let row = &phase[y & 1];
-        let interior_row = inside_y.contains(&y);
-        for x in 0..w {
-            let (c, red_beside) = row[x & 1];
-            let px = if interior_row && inside_x.contains(&x) {
-                let base = (y0 + y) * cfa.w + x0 + x;
-                let stride = cfa.w as i64;
-                malvar(|dx, dy| cfa.d[(base as i64 + dy * stride + dx) as usize], c, red_beside)
-            } else {
-                let (x, y) = (x as i64, y as i64);
-                malvar(|dx, dy| clamped(x + dx, y + dy), c, red_beside)
-            };
-            let i = (y * w + x) * 3;
-            out.d[i..i + 3].copy_from_slice(&px);
+    let mut strip_of = Strip::new(bw, STRIP + 2 * REACH);
+    // The colour the row has beside green, and the one it has not.
+    let (mut beside, mut other) = (vec![0f32; w], vec![0f32; w]);
+    for (strip, rows) in out.d.chunks_mut(STRIP * w * 3).enumerate() {
+        let top = strip * STRIP;
+        let bh = rows.len() / (w * 3) + 2 * REACH;
+        // Which colour each place of the strip is: two by two, as `REACH` is even.
+        let phase: [[usize; 2]; 2] = std::array::from_fn(|y| std::array::from_fn(|x| {
+            pattern.color_at(y0 + top + y, x0 + x)
+        }));
+        // Where green is in each of two rows.
+        let greens = phase.map(|row| usize::from(row[0] != 1));
+        for (y, row) in strip_of.root[..bw * bh].chunks_exact_mut(bw).enumerate() {
+            let from = &cfa.d[kit::reflect((y0 + top + y) as isize - reach, cfa.h) * cfa.w..][..cfa.w];
+            for (v, x) in row.iter_mut().zip(&columns) {
+                *v = from[*x] + ROOT_FROM;
+            }
+            for v in row.iter_mut() {
+                *v = v.abs().sqrt().copysign(*v);
+            }
+        }
+        strip_of.find_green(greens, bh);
+        let Strip { root, green, less, .. } = &strip_of;
+        for (y, line) in rows.chunks_exact_mut(w * 3).enumerate() {
+            let y = y + REACH;
+            let at = |dy: usize, dx: usize| &less[(y + dy - 1) * bw + REACH + dx - 1..][..w];
+            let (nw, n, ne) = (at(0, 0), at(0, 1), at(0, 2));
+            let (west, east) = (at(1, 0), at(1, 2));
+            let (sw, s, se) = (at(2, 0), at(2, 1), at(2, 2));
+            let green = &green[y * bw + REACH..][..w];
+            let root = &root[y * bw + REACH..][..w];
+            for x in 0..w {
+                let diagonal = green[x] - 0.25 * (nw[x] + ne[x] + sw[x] + se[x]);
+                let across = green[x] - 0.5 * (west[x] + east[x]);
+                let down = green[x] - 0.5 * (n[x] + s[x]);
+                let is_green = x & 1 == greens[y & 1];
+                beside[x] = if is_green { across } else { root[x] };
+                other[x] = if is_green { down } else { diagonal };
+            }
+            let (red, blue) = if phase[y & 1][1 - greens[y & 1]] == 0 { (&beside, &other) }
+                              else { (&other, &beside) };
+            let light = |r: f32| r * r.abs() - ROOT_FROM;
+            for (((px, r), g), b) in line.as_chunks_mut::<3>().0.iter_mut().zip(red).zip(green).zip(blue) {
+                *px = [light(*r), light(*g), light(*b)];
+            }
         }
     }
     out
 }
 
-/// One pixel of `demosaic`, reading the mosaic at offsets from it.
-#[inline(always)]
-fn malvar(at: impl Fn(i64, i64) -> f32, c: usize, red_beside: bool) -> [f32; 3] {
-    let centre = at(0, 0);
-    let (n1, s1, w1, e1) = (at(0, -1), at(0, 1), at(-1, 0), at(1, 0));
-    let (n2, s2, w2, e2) = (at(0, -2), at(0, 2), at(-2, 0), at(2, 0));
-    let (nw, ne, sw, se) = (at(-1, -1), at(1, -1), at(-1, 1), at(1, 1));
+/// What a strip is demosaiced in, kept from one strip to the next. The outer
+/// `REACH` is only there to be read.
+struct Strip {
+    w: usize,
+    root: Vec<f32>,
+    /// Green less the other colour, along the rows and along the columns, and how
+    /// much that changes along its own way.
+    across: Vec<f32>,
+    down: Vec<f32>,
+    by_row: Vec<f32>,
+    by_column: Vec<f32>,
+    /// Green everywhere, and it less what the sensor read.
+    green: Vec<f32>,
+    less: Vec<f32>,
+    room: [Vec<f32>; 2],
+}
 
-    let cross = n1 + s1 + w1 + e1;
-    let diag = nw + ne + sw + se;
-    let far = n2 + s2 + w2 + e2;
-    let far_h = w2 + e2;
-    let far_v = n2 + s2;
+impl Strip {
+    fn new(w: usize, h: usize) -> Strip {
+        let plane = || vec![0f32; w * h];
+        Strip { w, root: plane(), across: plane(), down: plane(), by_row: plane(),
+                by_column: plane(), green: plane(), less: plane(), room: [plane(), plane()] }
+    }
 
-    if c == 1 || c == 3 {
-        let hori = (5.0 * centre + 4.0 * (w1 + e1) - (nw + ne + sw + se) - far_h
-            + 0.5 * far_v)
-            / 8.0;
-        let vert = (5.0 * centre + 4.0 * (n1 + s1) - (nw + ne + sw + se) - far_v
-            + 0.5 * far_h)
-            / 8.0;
-        if red_beside { [hori, centre, vert] } else { [vert, centre, hori] }
-    } else {
-        let g = (4.0 * centre + 2.0 * cross - far) / 8.0;
-        let other = (6.0 * centre + 2.0 * diag - 1.5 * far) / 8.0;
-        if c == 0 { [centre, g, other] } else { [other, g, centre] }
+    /// The green of the strip's first `h` rows, from their square roots.
+    fn find_green(&mut self, greens: [usize; 2], h: usize) {
+        let (w, n) = (self.w, self.w * h);
+        let Strip { root, across, down, by_row, by_column, green, less, room, .. } = self;
+        let root = &root[..n];
+        less_other(across, root, greens, w, 1);
+        less_other(down, root, greens, w, w);
+        change(by_row, room, &across[..n], w, 1);
+        change(by_column, room, &down[..n], w, w);
+        green[..n].copy_from_slice(root);
+        let m = w - 2 * (REACH - 1);
+        for y in REACH - 1..h - REACH + 1 {
+            let i = y * w + REACH - 1;
+            let [a0, a1, a2, a3, a4] = five(across, i, 1, m);
+            let [d0, d1, d2, d3, d4] = five(down, i, w, m);
+            let (by_row, by_column, root) = (&by_row[i..][..m], &by_column[i..][..m], &root[i..][..m]);
+            let out = &mut green[i..][..m];
+            for x in 0..m {
+                let weight = |c: f32| 1.0 / ((c + 1e-4) * (c + 1e-4));
+                let (r, c) = (weight(by_row[x]), weight(by_column[x]));
+                let along_row = 0.125 * (a0[x] + 2.0 * (a1[x] + a2[x] + a3[x]) + a4[x]);
+                let along_column = 0.125 * (d0[x] + 2.0 * (d1[x] + d2[x] + d3[x]) + d4[x]);
+                let found = root[x] + (r * along_row + c * along_column) / (r + c);
+                out[x] = if (x + REACH - 1) & 1 == greens[y & 1] { root[x] } else { found };
+            }
+        }
+        for ((l, g), r) in less.iter_mut().zip(&green[..n]).zip(root) {
+            *l = g - r;
+        }
+    }
+}
+
+/// Five runs of `m` values, `step` apart, the middle one from `i`.
+fn five(d: &[f32], i: usize, step: usize, m: usize) -> [&[f32]; 5] {
+    std::array::from_fn(|k| &d[i + k * step - 2 * step..][..m])
+}
+
+/// Green less the other colour, along a `step`.
+fn less_other(out: &mut [f32], root: &[f32], greens: [usize; 2], w: usize, step: usize) {
+    let m = w - 4;
+    for y in 2..root.len() / w - 2 {
+        let i = y * w + 2;
+        let [a, b, c, d, e] = five(root, i, step, m);
+        let out = &mut out[i..][..m];
+        for x in 0..m {
+            let guess = 0.5 * (b[x] + c[x] + d[x]) - 0.25 * (a[x] + e[x]);
+            out[x] = if x & 1 == greens[y & 1] { c[x] - guess } else { guess - c[x] };
+        }
+    }
+}
+
+/// How much `d` changes along a `step`, over five by five.
+fn change(out: &mut [f32], [g, rows]: &mut [Vec<f32>; 2], d: &[f32], w: usize, step: usize) {
+    let n = d.len();
+    let (from, to) = (&d[..n - 2 * step], &d[2 * step..]);
+    for ((g, a), b) in g[step..].iter_mut().zip(from).zip(to) {
+        *g = (a - b).abs();
+    }
+    g[..step].fill(0.0);
+    g[n - step..n].fill(0.0);
+    let m = w - 4;
+    for i in (2..n).step_by(w) {
+        let [a, b, c, d, e] = five(g, i, 1, m);
+        for (x, v) in rows[i..][..m].iter_mut().enumerate() {
+            *v = a[x] + b[x] + c[x] + d[x] + e[x];
+        }
+    }
+    let m = n - 4 * w;
+    let [a, b, c, d, e] = five(rows, 2 * w, w, m);
+    for (x, v) in out[2 * w..][..m].iter_mut().enumerate() {
+        *v = a[x] + b[x] + c[x] + d[x] + e[x];
     }
 }
 
@@ -1033,6 +1183,52 @@ mod tests {
             }
         }
         method(&plane, cfa, 0, 0, truth.w, truth.h)
+    }
+
+    /// A photosite alone in the dark is mended; a star, which lights those beside
+    /// it, and noise are not.
+    #[test]
+    fn a_hot_photosite_is_mended_and_a_star_is_not() {
+        let cfa = CFA::new("RGGB");
+        let dark = || {
+            let mut p = Plane::new(40, 40);
+            for (i, v) in p.d.iter_mut().enumerate() {
+                *v = 0.001 * (1.0 + 0.8 * ((i * 7919 % 101) as f32 / 101.0 - 0.5));
+            }
+            p
+        };
+        let mut noise = dark();
+        assert_eq!(mend_hot(&mut noise, &cfa), 0);
+        let mut hot = dark();
+        hot.d[20 * 40 + 20] = 0.3;
+        assert_eq!(mend_hot(&mut hot, &cfa), 1);
+        assert!(hot.d[20 * 40 + 20] < 0.002);
+        let mut star = dark();
+        for (dx, dy, v) in [(0i32, 0i32, 0.3f32), (1, 0, 0.14), (-1, 0, 0.14), (0, 1, 0.14), (0, -1, 0.14)] {
+            star.d[((20 + dy) * 40 + 20 + dx) as usize] = v;
+        }
+        assert_eq!(mend_hot(&mut star, &cfa), 0);
+    }
+
+    /// A sharp edge between two greys, at any angle, comes out with no ring
+    /// around it and hardly any colour.
+    #[test]
+    fn a_sharp_edge_gets_no_ring_and_no_colour() {
+        let cfa = CFA::new("RGGB");
+        let (w, h) = (96usize, 96usize);
+        for angle in [0.0f32, 0.3, 0.785, 1.2, 1.571] {
+            let (s, c) = angle.sin_cos();
+            let mut plane = Plane::new(w, h);
+            for (i, v) in plane.d.iter_mut().enumerate() {
+                let (x, y) = ((i % w) as f32 - 48.0, (i / w) as f32 - 48.0);
+                *v = if x * c + y * s > 0.0 { 0.8 } else { 0.02 };
+            }
+            let out = demosaic(&plane, &cfa, 8, 8, 80, 80);
+            let (lo, hi) = out.d.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+            assert!(lo > -0.03 && hi < 1.1, "at {angle} it rang from {lo} to {hi}");
+            let coloured = out.px().iter().map(|p| (p[0] - p[2]).abs()).sum::<f32>() / 6400.0;
+            assert!(coloured < 0.006, "at {angle} it was coloured by {coloured}");
+        }
     }
 
     /// A flat field has one right answer and every interpolator must find it.

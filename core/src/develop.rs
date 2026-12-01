@@ -110,6 +110,14 @@ pub struct Region {
     pub full_h: usize,
 }
 
+impl Region {
+    /// Where the piece is, as the interface takes it.
+    pub fn place(&self) -> Value {
+        json!({"x": self.x, "y": self.y, "width": self.image.w, "height": self.image.h,
+               "full_width": self.full_w, "full_height": self.full_h})
+    }
+}
+
 /// How far past the edges of a region it is developed, then cut back, for a
 /// frame `long` pixels on its long edge.
 fn region_margin(long: usize) -> usize {
@@ -265,7 +273,11 @@ impl Development {
                 if let Some(cb) = progress.as_mut() {
                     cb(0.02, "vignetting");
                 }
-                let info = lensdb::apply_vignetting(src.to_mut(), m);
+                let info = if self.meta.shading_evened {
+                    json!({"applied": false, "reason": "evened_by_the_file"})
+                } else {
+                    lensdb::apply_vignetting(src.to_mut(), m)
+                };
                 infos.insert("vignetting".into(), info);
             }
             if s.on("lens_distortion") || s.on("lens_tca") {
@@ -327,8 +339,12 @@ impl Development {
     /// through the lens and the framing as `corrected` puts `src`, at no more
     /// than half the size, which is plenty for a mask and a quarter of the work.
     /// None where nothing clipped.
-    fn clip_marks(&self, s: &Settings, long_edge: Option<usize>, crop: bool, src: &Image)
-                  -> Option<grade::Vouched> {
+    fn clip_marks(&self, range: Range, s: &Settings, long_edge: Option<usize>, crop: bool,
+                  src: &Image) -> Option<grade::Vouched> {
+        // Only an HDR picture has a use for them.
+        if range != Range::Hdr {
+            return None;
+        }
         let (fw, fh) = (self.linear.w, self.linear.h);
         if !self.saturation.iter().any(|v| *v as f32 / 255.0 > grade::CLIPPED_FROM) {
             return None;
@@ -397,6 +413,18 @@ impl Development {
     /// `render` has to squeeze under white.
     pub fn render_hdr(&mut self, settings: &Settings, long_edge: Option<usize>, crop: bool,
                       progress: Option<&mut dyn FnMut(f32, &str)>) -> Image {
+        self.render_in(Range::Hdr, settings, long_edge, crop, progress)
+    }
+
+    /// Develop the picture in Display P3 (`kit::Range::Wide`): what `render`
+    /// develops, with the colours it has no room for.
+    pub fn render_wide(&mut self, settings: &Settings, long_edge: Option<usize>, crop: bool,
+                       progress: Option<&mut dyn FnMut(f32, &str)>) -> Image {
+        self.render_in(Range::Wide, settings, long_edge, crop, progress)
+    }
+
+    fn render_in(&mut self, range: Range, settings: &Settings, long_edge: Option<usize>,
+                 crop: bool, progress: Option<&mut dyn FnMut(f32, &str)>) -> Image {
         if long_edge.is_none() {
             self.release_region();
         }
@@ -407,14 +435,16 @@ impl Development {
         };
         let key = self.graded_key(settings, long_edge, crop);
         let mut report = Report::new();
-        let rgb = match self.graded_hdr.as_ref().filter(|g| long_edge.is_some() && g.key == key) {
+        // Only an HDR picture is previewed, and looked at again.
+        let keep = long_edge.is_some() && range == Range::Hdr;
+        let rgb = match self.graded_hdr.as_ref().filter(|g| keep && g.key == key) {
             Some(g) => g.image.clone(),
             None => {
                 let masks = self.masks_for(settings);
-                let (rgb, decided, _) = self.grade_frame(settings, long_edge, crop, Range::Hdr,
+                let (rgb, decided, _) = self.grade_frame(settings, long_edge, crop, range,
                                                          Some(decided), &masks, progress,
                                                          &mut report);
-                if long_edge.is_some() {
+                if keep {
                     self.graded_hdr = Some(Graded { key, image: rgb.clone(),
                                                     report: Report::new(), decided });
                 }
@@ -422,7 +452,7 @@ impl Development {
             }
         };
         let window = Window::whole(&rgb);
-        finish(rgb, settings, window, Range::Hdr, &mut report)
+        finish(rgb, settings, window, range, &mut report)
     }
 
     /// Everything before `finish`: the frame corrected, framed and graded, with
@@ -436,9 +466,7 @@ impl Development {
         // `corrected` and geometry::stats_view.
         let (src, lens_info, stats_rect, marks) =
             self.corrected(settings, long_edge, crop, &mut progress);
-        let marks = marks.or_else(|| {
-            if range == Range::Hdr { self.clip_marks(settings, long_edge, crop, &src) } else { None }
-        });
+        let marks = marks.or_else(|| self.clip_marks(range, settings, long_edge, crop, &src));
         self.report_lens(settings, &lens_info, report);
 
         // Of the whole frame, not of what the framing kept of it.
@@ -553,7 +581,7 @@ impl Development {
 
     /// A piece of the framed picture at full size, as it would be in an export.
     pub fn render_region(&mut self, settings: &Settings, centre: (f32, f32), want: (usize, usize),
-                         mut progress: Option<&mut dyn FnMut(f32, &str)>) -> Region {
+                         range: Range, mut progress: Option<&mut dyn FnMut(f32, &str)>) -> Region {
         let key = corrected_key(settings, None, true);
         let fresh = !matches!(&self.full_frame, Some((k, spots, _, _)) if *k == key && *spots == settings.spots);
         if fresh {
@@ -563,6 +591,7 @@ impl Development {
             self.full_frame = Some((key, settings.spots.clone(), full, marks));
         }
         let (key, spots, full, marks) = self.full_frame.take().expect("made above");
+        let marks = marks.or_else(|| self.clip_marks(range, settings, None, true, &full));
         // Healed above, on the whole frame.
         let healed = Settings { spots: Vec::new(), ..settings.clone() };
         let decided = self.decide(settings);
@@ -588,10 +617,11 @@ impl Development {
             decided: Some(decided),
             progress: graded_progress.as_mut().map(|f| &mut **f as &mut dyn FnMut(f32, &str)),
             vouched: piece_marks,
+            range,
             ..self.process_args(settings, &masks, window)
         };
         let (rgb, _) = grade::process(piece, &healed, args, &mut report);
-        let rgb = finish(rgb, settings, window, Range::Sdr, &mut report);
+        let rgb = finish(rgb, settings, window, range, &mut report);
         Region { image: rgb.crop(x - x0, y - y0, w, h), x, y, full_w: fw, full_h: fh }
     }
 }
@@ -720,6 +750,12 @@ impl Development {
                 _ => false,
             };
             flat.enabled.insert(key.to_string(), if keep { settings.on(key) } else { false });
+        }
+        // As the camera showed it: with its own brightening of what the sensor
+        // recorded, and a merge, which is kept in its darkest frame's light, in
+        // its reference frame's.
+        if !flat.on("exposure") {
+            flat.exposure_bias += crate::analyze::METERED_EV + self.profile.kept_above_stops;
         }
         let lut = crate::lut::generation();
         if let Some((s, edge, g, img)) = &self.baseline {
@@ -963,6 +999,7 @@ fn detail(key: &str, info: &Value) -> Value {
         "contrast" => json!({"code": "contrast",
                              "params": {"amount": g("s_curve"), "spread": g("spread")}}),
         "blue" => json!({"code": "blue"}),
+        "defringe" => json!({"code": "defringe", "params": {"share": g("share")}}),
         "vibrance" => json!({"code": "vibrance", "params": {"boost": g("final_boost")}}),
         "denoise_chroma" | "denoise_luma" => json!({"code": "denoise",
                              "params": {"blend": g("blend"), "radius": g("radius")}}),
@@ -1042,6 +1079,33 @@ mod tests {
                 "the empty corners moved the exposure from {cropped} to {uncropped} EV");
     }
 
+    /// A merge is kept in its darkest frame's light, and its "before" is in its
+    /// reference frame's: as bright as that frame's alone.
+    #[test]
+    fn the_before_of_a_merge_is_as_bright_as_its_reference() {
+        let one = development().baseline(&Settings::default(), Some(64));
+        let mut dim = development().linear.clone();
+        dim.scale(0.125);
+        let meta = Meta { bracket_stops: 6.0, kept_above_stops: 3.0, ..Meta::default() };
+        let mut merged = Development::from_frame("merge", dim, meta, Vec::new(), None);
+        let of_merge = merged.baseline(&Settings::default(), Some(64));
+        let light = |img: &Image| kit::luminance(img).d.iter().sum::<f32>();
+        let ratio = light(&of_merge) / light(&one);
+        assert!((ratio - 1.0).abs() < 0.1, "{ratio}");
+    }
+
+    /// The 100 % view of an HDR picture is a piece of the HDR export.
+    #[test]
+    fn an_hdr_piece_is_a_piece_of_the_hdr_picture() {
+        let s = Settings::default();
+        let mut dev = development();
+        let whole = dev.render_region(&s, (0.5, 0.5), (10_000, 10_000), Range::Hdr, None).image;
+        let full = dev.render_hdr(&s, None, true, None);
+        for (a, b) in whole.d.iter().zip(&full.d) {
+            assert!((a - b).abs() < 0.02, "{a} against {b}");
+        }
+    }
+
     /// The same of the HDR preview, which is kept on its own.
     #[test]
     fn a_kept_hdr_preview_gives_the_same_picture() {
@@ -1099,9 +1163,9 @@ mod tests {
         let s = Settings::from_json(&json!({"clarity": 0.6, "denoise": 0.5, "vignette": 0.7, "dehaze": 0.6,
             "grain": 0.5, "filters": [{"kind": "linear", "a": [0.5, 0.0], "b": [0.5, 0.7],
             "exposure": -0.8}]}));
-        let whole = dev.render_region(&s, (0.5, 0.5), (10_000, 10_000), None);
+        let whole = dev.render_region(&s, (0.5, 0.5), (10_000, 10_000), Range::Sdr, None);
         assert_eq!((whole.image.w, whole.image.h, whole.x, whole.y), (640, 420, 0, 0));
-        let piece = dev.render_region(&s, (0.7, 0.3), (160, 120), None);
+        let piece = dev.render_region(&s, (0.7, 0.3), (160, 120), Range::Sdr, None);
         assert_eq!((piece.full_w, piece.full_h), (640, 420));
         let mut worst = 0f32;
         for y in 0..piece.image.h {
@@ -1155,6 +1219,10 @@ mod tests {
         let meta = Meta { make: "SONY".into(), model: "ILCE-5000".into(),
                           lens_model: "E 30mm F1.4".into(), focal_mm: 30.0, aperture: 1.4,
                           ..Meta::default() };
+        let even = Meta { shading_evened: true, ..meta.clone() };
+        let mut even = Development::from_frame("test", Image::new(96, 64), even, Vec::new(), Some(&db));
+        let (_, report) = even.render(&Settings::default(), Some(64), true, None);
+        assert_eq!(report.get("vignetting")["reason"], "evened_by_the_file");
         let mut dev = Development::from_frame("test", Image::new(96, 64), meta, Vec::new(), Some(&db));
         let found = |dev: &mut Development, s: &Settings| {
             let (_, report) = dev.render(s, Some(64), true, None);

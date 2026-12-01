@@ -7,7 +7,7 @@
   import Meta from '$lib/components/Meta.svelte';
   import * as api from '$lib/api.js';
   import { t, n, signed, shutter, loose, localized } from '$lib/i18n.svelte.js';
-  import { errorText, RAW_ACCEPT } from '$lib/format.js';
+  import { errorText, saveFile, RAW_ACCEPT } from '$lib/format.js';
   import { app, mergesHdr, resetForNewPhoto, FRAME } from '$lib/state.svelte.js';
 
   /** How the frames are combined. The exposure merge decodes each frame as it
@@ -21,6 +21,7 @@
    *  the module holds them in this same order. */
   let frames = $state([]);
   let align = $state(true);
+  let deep = $state(false);     // deep noise reduction on every frame
   // Automatic by default: the merge can measure how much of the scene actually
   // moved, and a fixed setting cannot. The slider is still here to overrule it.
   let deghostAuto = $state(true);
@@ -67,10 +68,7 @@
     if (result && !result.stack) result = null;
     if (next === 'hdr' && frames.length) {
       result = null;
-      const files = frames;
-      frames = [];
-      await api.mergeReset().catch(() => {});
-      await decodeAll(files);
+      await decodeAgain();
     } else if (was === 'hdr') {
       await api.mergeReset().catch(() => {});
       findings = [];
@@ -162,14 +160,14 @@
   }
 
   /** Decode frames into the exposure merge, one at a time. */
-  async function decodeAll(entries) {
+  async function decodeAll(entries, clean = false) {
     for (const { file } of entries) {
       app.busy = true;
       app.busyKey = 'busy.mergeAdd';
       app.busyParams = { file: file.name };
       try {
-        const info = await api.mergeAdd(file);
-        frames = [...frames, { ...info, file, uid: ++uid }];
+        const info = await api.mergeAdd(file, { deep: clean });
+        frames = [...frames, { ...info, file, deep: clean, uid: ++uid }];
         await check();
       } catch (err) {
         error = errorText(err);
@@ -179,6 +177,15 @@
         app.progress = null;
       }
     }
+  }
+
+  /** The same frames decoded from the start, into an empty merge. */
+  async function decodeAgain(clean = false) {
+    await api.mergeReset();
+    const files = frames;
+    frames = [];
+    await decodeAll(files, clean);
+    return frames.length === files.length;
   }
 
   async function remove(index) {
@@ -256,6 +263,12 @@
     app.busyKey = 'busy.merge';
     app.busyParams = {};
     try {
+      // Cleaned only once the bracket is settled: each frame takes up to a minute.
+      if (frames.some((f) => f.deep !== deep)) {
+        if (!await decodeAgain(deep)) return;
+        app.busy = true;
+        app.busyKey = 'busy.merge';
+      }
       const info = await api.mergeFinish({ align, deghost: deghostAuto ? -1 : deghost });
       // The module hands its frames to the merge and keeps nothing, so the list
       // has to go with them.
@@ -285,11 +298,25 @@
     app.rollAt = -1;
     app.id = info.id;
     app.info = info;
-    // The edges not every frame covers are fitted out, until a crop is drawn.
-    app.settings.framing.within = info.merge?.covered ?? null;
     app.step = FRAME;
     app.message = '';
     goto(localized('/'));
+  }
+
+  /** The merge as it is, to be developed another day or elsewhere. */
+  async function saveDng() {
+    app.busy = true;
+    app.busyKey = 'busy.mergeDng';
+    error = '';
+    try {
+      const { blob } = await api.mergeDng();
+      saveFile(blob, `${result.referenceName.replace(/\.[^.]+$/, '')}_merge.dng`);
+    } catch (err) {
+      error = errorText(err);
+    } finally {
+      app.busy = false;
+      app.busyKey = '';
+    }
   }
 
   const percent = (value) => `${n(value * 100, value < 0.01 ? 2 : 1)} %`;
@@ -470,6 +497,13 @@
             </span>
           </label>
           {#if !stacking}
+          <label class="option flex items-start gap-2.5">
+            <input type="checkbox" bind:checked={deep} />
+            <span>
+              <strong>{t('finish.deep')}</strong>
+              <small>{t('merge.deepHint')}</small>
+            </span>
+          </label>
           <div class="option slider">
             <div class="row">
               <strong>{t('merge.deghost')}</strong>
@@ -558,7 +592,7 @@
             <li>{maxShift > 0
               ? t('merge.shifts', { pixels: maxShift })
               : t('merge.noShifts')}</li>
-            {#if result.merge.covered}<li>{t('merge.covered')}</li>{/if}
+            {#if result.covered}<li>{t('merge.covered')}</li>{/if}
             {#if result.merge.ghosted > 0}
               <li>{t('merge.ghosted', { percent: percent(result.merge.ghosted) })}</li>
             {/if}
@@ -574,8 +608,10 @@
           </ul>
           <div class="flex flex-wrap gap-2.5">
             <button onclick={develop}>{t('merge.develop')}</button>
+            <button class="ghost" onclick={saveDng} disabled={app.busy}>{t('merge.dng')}</button>
             <button class="ghost" onclick={clear}>{t('merge.again')}</button>
           </div>
+          <p class="hint">{t('merge.dngHint')}</p>
         </section>
       {/if}
     </div>

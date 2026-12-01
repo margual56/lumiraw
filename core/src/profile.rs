@@ -145,6 +145,12 @@ pub fn derive(meta: &Meta, w: usize, h: usize, crop_factor: Option<f32>) -> Capt
         p.notes.push(json!({"code": "noise",
             "params": {"iso": p.iso as i64, "stops": round_to(p.usable_stops, 1)}}));
     }
+    // After deep noise reduction the ISO no longer says how noisy the frame is.
+    // Only the noise measured on the cleaned frame decides, or the usual noise
+    // reduction would smear what the network already cleaned.
+    if meta.denoised.is_some() {
+        p.noise_prior = 0.0;
+    }
 
     // Camera shake.
     // The hand-holding rule only describes a hand.

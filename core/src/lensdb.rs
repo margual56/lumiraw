@@ -165,7 +165,7 @@ impl LensMatch {
 /// The lens corrections a Sony body writes into every raw (tags 0x7032,
 /// 0x7035 and 0x7037), read as darktable reads them: one value per knot, the
 /// knots spread evenly over the half diagonal.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, Deserialize)]
 pub struct Embedded {
     /// How far out to sample, as a fraction of the radius, for each knot.
     pub dist: Vec<f32>,

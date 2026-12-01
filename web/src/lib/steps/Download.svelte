@@ -16,7 +16,11 @@
 
   let format = $state('jpeg');
   let quality = $state(92);
-  let maxSize = $state('');
+  // The long edge: one of SIZES, or 'other' and the one typed.
+  let size = $state(null);
+  let typed = $state(null);
+  const valid = $derived(size !== 'other' || (Number.isInteger(typed) && typed >= LEAST));
+  const maxSize = $derived(size === 'other' ? typed : size);
   let working = $state(false);
 
   const lossy = $derived(['jpeg', 'webp'].includes(chosen));
@@ -43,7 +47,8 @@
 
   // 1080 is what Instagram and most feeds show a picture at; anything larger
   // is resized again on their side, and less kindly.
-  const SIZES = ['', '4000', '2560', '1600', '1080'];
+  const SIZES = [null, 4000, 2560, 1600, 1080];
+  const LEAST = 16;
 
   const kept = $derived(app.roll.filter((item) => item.keep).length);
   let batch = $state(null);      // { text, progress } while the roll exports
@@ -57,7 +62,7 @@
     const started = performance.now();
     try {
       const { blob, count, failed } = await exportRoll({
-        format: chosen, quality, max_size: maxSize || null, space: exportSpace(),
+        format: chosen, quality, max_size: maxSize, space: exportSpace(),
         onstatus: (text, progress) => (batch = { text, progress }),
       });
       const first = (app.roll.find((item) => item.keep)?.name ?? NAME).replace(/\.[^.]+$/, '');
@@ -88,7 +93,7 @@
         settings: app.settings,
         format: readable ? format : 'png8',
         quality,
-        max_size: maxSize || null,
+        max_size: maxSize,
         original_name: app.info.original_name,
       }, (progress, stage) => {
         app.job = { progress, stage, stage_params: {},
@@ -115,7 +120,7 @@
         settings: app.settings,
         format: chosen,
         quality,
-        max_size: maxSize || null,
+        max_size: maxSize,
         original_name: app.info.original_name,
         space: exportSpace(),
       }, (progress, stage) => {
@@ -167,14 +172,23 @@
 
     <div class="field">
       <label for="maxsize">{t('download.longEdge')}</label>
-      <select id="maxsize" bind:value={maxSize}>
-        {#each SIZES as size}
-          <option value={size}>
-            {size ? t('download.px', { size: n(Number(size), 0) }) : t('download.full')}
+      <select id="maxsize" bind:value={size}>
+        {#each SIZES as px}
+          <option value={px}>
+            {px ? t('download.px', { size: n(px, 0) }) : t('download.full')}
           </option>
         {/each}
+        <option value="other">{t('download.other')}</option>
       </select>
     </div>
+    {#if size === 'other'}
+      <div class="field">
+        <label for="typedsize">{t('download.otherSize')}</label>
+        <input id="typedsize" type="number" inputmode="numeric" min={LEAST} step="1"
+               placeholder="2048" bind:value={typed} />
+      </div>
+      <p class="hint small">{t('download.otherHint')}</p>
+    {/if}
 
     <!-- Print colour and slicing, which most downloads never need. The dot
          says when something in here is changing the download or the view. -->
@@ -182,18 +196,18 @@
       <Section title={t('download.advanced')} group="download"
                edited={cmyk || app.colour.proof}>
         <ColourOut />
-        <button class="ghost roll" onclick={slice} disabled={working}>{t('slice.fromDevelop')}</button>
+        <button class="ghost roll" onclick={slice} disabled={working || !valid}>{t('slice.fromDevelop')}</button>
         <p class="hint small">{t('slice.fromDevelopHint')}</p>
       </Section>
     </div>
 
     {#if graded}<p class="lede">{graded}</p>{/if}
-    <button class="go" onclick={download} disabled={working}>
+    <button class="go" onclick={download} disabled={working || !valid}>
       {working ? t('download.working') : t('download.button')}
     </button>
 
     {#if app.roll.length > 1}
-      <button class="ghost roll" onclick={downloadRoll} disabled={working || !kept}>
+      <button class="ghost roll" onclick={downloadRoll} disabled={working || !kept || !valid}>
         {t('roll.button', { count: kept })}
       </button>
       <p class="hint small">{t('roll.explain')}</p>
@@ -229,6 +243,11 @@
   .roll { margin-top: 8px; width: 100%; }
   .advanced { margin: 4px 0 14px; }
   .small { display: block; margin-top: 4px; @include small(11.5px); }
+  input[type='number'] {
+    display: block; width: 100%; margin-top: 6px; padding: 9px 11px; border-radius: 8px;
+    border: 1px solid var(--color-line); background: var(--color-panel-2);
+    color: var(--color-ink); font: inherit; font-size: 14px;
+  }
   .hint { white-space: pre-line; }
   .track {
     height: 5px; border-radius: 3px; background: var(--color-panel-2); overflow: hidden;

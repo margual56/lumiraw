@@ -1,6 +1,6 @@
 //! Several exposures of one scene, merged into one photograph with more range.
 
-use crate::{DecodeError, Finding, Lenses, MergeNotes, MergeOptions, Photo, Progress};
+use crate::{with_denoiser, DecodeError, Finding, Lenses, MergeNotes, MergeOptions, Photo, Progress};
 use lumiraw_core::merge::{self, Frame};
 use serde_json::{json, Value};
 
@@ -40,9 +40,20 @@ impl Bracket {
 
     /// Decode a frame and add it.
     pub fn add(&mut self, name: &str, bytes: &[u8]) -> Result<FrameInfo, DecodeError> {
-        let frame = Frame::open(name, bytes)?;
+        Ok(self.push(Frame::open(name, bytes)?))
+    }
+
+    /// `add`, with deep noise reduction on the raw mosaic first; see
+    /// `open_denoised`.
+    pub fn add_denoised(&mut self, name: &str, bytes: &[u8], progress: &mut dyn FnMut(f32))
+                        -> Result<FrameInfo, DecodeError> {
+        let frame = with_denoiser(progress, |d| Frame::open_with(name, bytes, Some(d)))?;
+        Ok(self.push(frame))
+    }
+
+    fn push(&mut self, frame: Frame) -> FrameInfo {
         let info = FrameInfo {
-            name: name.to_string(),
+            name: frame.name.clone(),
             width: frame.linear.w,
             height: frame.linear.h,
             iso: frame.meta.iso,
@@ -52,7 +63,7 @@ impl Bracket {
             exposure: frame.exposure(),
         };
         self.frames.push(frame);
-        Ok(info)
+        info
     }
 
     /// Drop a frame, without decoding the others again. False if there is no
@@ -117,7 +128,6 @@ pub fn notes_json(notes: &MergeNotes) -> Value {
         // What the deghosting was set to, so the interface can say so when
         // it was the merge rather than the photographer that chose it.
         "deghost_used": (notes.deghost_used * 100.0).round() / 100.0,
-        "covered": notes.covered,
         "uncovered": (notes.uncovered * 10000.0).round() / 10000.0,
         // What the photographer asked for, against what the frames turned
         // out to be. These differ when the camera ran out of shutter.

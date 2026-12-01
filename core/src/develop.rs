@@ -48,9 +48,12 @@ pub struct Development {
     graded_hdr: Option<Graded>,
     /// The sky and subject masks found for a framing, keyed on it.
     masks: Option<(String, crate::masks::Masks)>,
-    /// Whether deep noise reduction was asked for when the file was opened,
-    /// and what it measured if it could run.
-    deep_denoise: Option<Option<crate::denoise::Noise>>,
+    /// Whether deep noise reduction was asked for when the file was opened;
+    /// `Meta::denoised` says if it could run.
+    deep_asked: bool,
+    /// How far the camera brightened its own picture of this, in stops; see
+    /// `match_camera`.
+    camera_ev: Option<f32>,
     /// How near every pixel of a single raw came to clipping on the sensor
     /// (`Decoded::saturation`); empty for a merge or a stack.
     saturation: Vec<u8>,
@@ -124,6 +127,22 @@ fn region_margin(long: usize) -> usize {
     (long / 17).max(64)
 }
 
+/// The largest picture that is kept, and decided on its own.
+const KEPT_MOST: usize = 4000;
+
+/// How many values the pictures kept may come to: two of the largest there are.
+const CACHE_MOST: usize = 2 * KEPT_MOST * KEPT_MOST * 3;
+
+/// Whether a picture of this size is kept to be looked at again. A larger one is
+/// developed as a full-size one is: there is no room for two.
+fn keeps(long_edge: Option<usize>) -> bool {
+    long_edge.is_some_and(|e| e <= KEPT_MOST)
+}
+
+/// How many times larger than the picture asked for the frame a crop is cut from
+/// may be.
+const CROP_ROOM: usize = 3;
+
 impl Development {
     pub fn open(filename: &str, bytes: &[u8], db: Option<&Database>)
                 -> Result<Development, decode::DecodeError> {
@@ -138,13 +157,7 @@ impl Development {
         let d = decode::decode(bytes, denoiser)?;
         let mut dev = Self::from_frame(filename, d.img, d.meta, decode::collect_exif(bytes), db);
         dev.saturation = d.saturation;
-        dev.deep_denoise = asked.then_some(d.denoised);
-        // The ISO no longer says how noisy the frame is. Only the noise
-        // measured on the cleaned frame decides from here, or the usual noise
-        // reduction would smear what the network already cleaned.
-        if d.denoised.is_some() {
-            dev.profile.noise_prior = 0.0;
-        }
+        dev.deep_asked = asked;
         Ok(dev)
     }
 
@@ -192,7 +205,8 @@ impl Development {
             graded: None,
             graded_hdr: None,
             masks: None,
-            deep_denoise: None,
+            deep_asked: false,
+            camera_ev: None,
             saturation: Vec::new(),
         }
     }
@@ -239,6 +253,11 @@ impl Development {
         chosen.or_else(|| self.lens_match.clone())
     }
 
+    /// The frame as a DNG; see `dng`.
+    pub fn dng(&self, modified: Option<&str>) -> Vec<u8> {
+        crate::dng::write(&self.linear, &self.meta, &self.exif, modified)
+    }
+
     pub fn width(&self) -> usize {
         self.linear.w
     }
@@ -260,8 +279,10 @@ impl Development {
         // Borrowed until a stage has to write to it, so a full-size frame
         // is only copied when nothing else makes a new one.
         let mut src = match self.working_edge(s, long_edge, crop) {
-            None => Cow::Borrowed(&self.linear),
-            Some(e) => Cow::Owned(kit::thumbnail(&self.linear, e)),
+            Some(e) if e < self.linear.w.max(self.linear.h) => {
+                Cow::Owned(kit::thumbnail(&self.linear, e))
+            }
+            _ => Cow::Borrowed(&self.linear),
         };
         // What a merged bracket's frames vouched for, read off its own values
         // before the lens moves them, and then moved with them.
@@ -311,8 +332,9 @@ impl Development {
         }
         let src = src.into_owned();
         let marks = marks.map(|mk| grade::Vouched::from_marks(&self.moved(mk, s, crop)));
-        if long_edge.is_some() {
-            if self.cache.len() > 6 {
+        if keeps(long_edge) {
+            let held = self.cache.iter().map(|c| c.1.d.len()).sum::<usize>() + src.d.len();
+            if self.cache.len() > 6 || held > CACHE_MOST {
                 self.cache.clear();
             }
             self.cache.push((key, src.clone(), eff, infos.clone(), marks.clone()));
@@ -365,7 +387,7 @@ impl Development {
                   -> (Image, Report) {
         // A full-size render has no room for a second full-size frame kept
         // for looking around at 100 %.
-        if long_edge.is_none() {
+        if !keeps(long_edge) {
             self.release_region();
         }
         if let Some(g) = self.kept(settings, long_edge, crop) {
@@ -375,7 +397,7 @@ impl Development {
             return (finish(image, settings, window, Range::Sdr, &mut report), report);
         }
         // A full-size render applies what the preview decided.
-        let decided = long_edge.is_none().then(|| self.decide(settings));
+        let decided = (!keeps(long_edge)).then(|| self.decide(settings));
         let key = self.graded_key(settings, long_edge, crop);
         let masks = self.masks_for(settings);
         let mut report = Report::new();
@@ -401,7 +423,7 @@ impl Development {
         }
         // Only previews are kept: a full-size frame is too big to hold twice.
         // The one a full-size frame was decided on stays.
-        if long_edge.is_some() {
+        if keeps(long_edge) {
             self.graded = Some(Graded { key, image: rgb.clone(), report: report.clone(), decided });
         }
         let window = Window::whole(&rgb);
@@ -425,18 +447,19 @@ impl Development {
 
     fn render_in(&mut self, range: Range, settings: &Settings, long_edge: Option<usize>,
                  crop: bool, progress: Option<&mut dyn FnMut(f32, &str)>) -> Image {
-        if long_edge.is_none() {
+        if !keeps(long_edge) {
             self.release_region();
         }
         // What the ordinary picture of this size was given.
-        let decided = match long_edge {
-            None => self.decide(settings),
-            Some(_) => self.decide_at(settings, long_edge, crop),
+        let decided = if keeps(long_edge) {
+            self.decide_at(settings, long_edge, crop)
+        } else {
+            self.decide(settings)
         };
         let key = self.graded_key(settings, long_edge, crop);
         let mut report = Report::new();
         // Only an HDR picture is previewed, and looked at again.
-        let keep = long_edge.is_some() && range == Range::Hdr;
+        let keep = keeps(long_edge) && range == Range::Hdr;
         let rgb = match self.graded_hdr.as_ref().filter(|g| keep && g.key == key) {
             Some(g) => g.image.clone(),
             None => {
@@ -497,7 +520,7 @@ impl Development {
     fn kept(&mut self, settings: &Settings, long_edge: Option<usize>, crop: bool)
             -> Option<&Graded> {
         let key = self.graded_key(settings, long_edge, crop);
-        self.graded.as_ref().filter(|g| long_edge.is_some() && g.key == key)
+        self.graded.as_ref().filter(|g| keeps(long_edge) && g.key == key)
     }
 
     fn graded_key(&mut self, settings: &Settings, long_edge: Option<usize>, crop: bool)
@@ -550,8 +573,8 @@ impl Development {
     }
 
     /// How large to make the frame before framing it, for a picture `long_edge`
-    /// on its long edge once framed. A crop is cut from a frame up to three
-    /// times larger, or a tight one would come out a fraction of the size.
+    /// on its long edge once framed. A crop is cut from a frame up to
+    /// `CROP_ROOM` times larger, or a tight one would come out a fraction of the size.
     fn working_edge(&self, s: &Settings, long_edge: Option<usize>, crop: bool) -> Option<usize> {
         let e = long_edge?;
         let (w, h) = (self.linear.w, self.linear.h);
@@ -562,7 +585,23 @@ impl Development {
         let (canvas_h, canvas_w) = geometry::canvas_size(w, h, &s.framing);
         let kept = (cw * canvas_w as f32).max(ch * canvas_h as f32).max(1.0);
         let wanted = (e as f32 * native as f32 / kept).round() as usize;
-        Some(wanted.clamp(e, 3 * e))
+        // Rounded on the way, the crop of a frame that size may be a pixel or two
+        // off what was asked for.
+        let exact = (wanted.saturating_sub(4)..wanted + 8).min_by_key(|at| {
+            let (w, h) = kit::thumbnail_size(w, h, *at);
+            (geometry::kept_edge(w, h, &s.framing).abs_diff(e), at.abs_diff(wanted))
+        });
+        Some(exact.expect("some sizes to try").clamp(e, CROP_ROOM * e))
+    }
+
+    /// The `long_edge` to ask for, for a picture to come out at `e` however little
+    /// of the frame the crop keeps, as far as there are pixels for it. Previews
+    /// stay within `CROP_ROOM`; a file does not.
+    pub fn edge_for(&self, s: &Settings, e: usize) -> usize {
+        let native = self.linear.w.max(self.linear.h);
+        let kept = geometry::kept_edge(self.linear.w, self.linear.h, &s.framing).max(1);
+        let wanted = (e as f64 * native as f64 / kept as f64).ceil() as usize;
+        e.max(wanted.min(native).div_ceil(CROP_ROOM))
     }
 
     /// The blur focus recovery aims at, in pixels of a render whose whole
@@ -733,7 +772,36 @@ fn finish(mut rgb: Image, settings: &Settings, window: Window, range: Range, rep
     rgb
 }
 
+/// The least and the most a camera may have brightened its own picture.
+const CAMERA_EV: (f32, f32) = (-1.0, 5.0);
+
 impl Development {
+    /// Measure how far the camera brightened what its sensor recorded, on the
+    /// picture it embedded in the file: what `baseline` shows the frame at.
+    pub fn match_camera(&mut self, preview: &Image) {
+        let edge = preview.w.max(preview.h);
+        let mut frame = kit::thumbnail(&self.linear, edge);
+        // The preview may be of another shape: a part of the frame, in its middle.
+        let shape = preview.w as f32 / preview.h as f32;
+        let w = ((frame.h as f32 * shape).round() as usize).clamp(1, frame.w);
+        let h = ((frame.w as f32 / shape).round() as usize).clamp(1, frame.h);
+        frame = frame.crop((frame.w - w) / 2, (frame.h - h) / 2, w, h);
+        let lightness = |img: &Image| {
+            img.px().iter().map(|p| kit::luminance_px(p).max(0.0).cbrt()).sum::<f32>()
+                / img.px().len().max(1) as f32
+        };
+        let wanted = lightness(preview);
+        let (mut low, mut high) = CAMERA_EV;
+        for _ in 0..16 {
+            let ev = 0.5 * (low + high);
+            let mut shown = frame.clone();
+            shown.scale(ev.exp2());
+            grade::filmic(&mut shown);
+            if lightness(&shown) < wanted { low = ev } else { high = ev }
+        }
+        self.camera_ev = Some(0.5 * (low + high));
+    }
+
     /// The same frame with every automatic correction switched off.
     pub fn baseline(&mut self, settings: &Settings, long_edge: Option<usize>) -> Image {
         let mut flat = settings.clone();
@@ -755,7 +823,8 @@ impl Development {
         // recorded, and a merge, which is kept in its darkest frame's light, in
         // its reference frame's.
         if !flat.on("exposure") {
-            flat.exposure_bias += crate::analyze::METERED_EV + self.profile.kept_above_stops;
+            flat.exposure_bias += self.camera_ev.unwrap_or(crate::analyze::METERED_EV)
+                + self.profile.kept_above_stops;
         }
         let lut = crate::lut::generation();
         if let Some((s, edge, g, img)) = &self.baseline {
@@ -926,6 +995,9 @@ impl Development {
             // and whether the camera wrote corrections of its own.
             "lens_choices": self.lenses.as_ref().map_or(Vec::new(), |db| db.lenses.iter()
                 .map(|l| json!({"model": l.model, "name": lensdb::full_name(l)})).collect()),
+            // A merged bracket, and the part of it worth keeping.
+            "bracket": self.meta.bracket_stops > 0.0,
+            "covered": self.meta.covered,
             "lens_camera": self.meta.embedded_lens.is_some(),
             "lens_identified": self.meta.lens_identified.as_ref().map(|(maker, lens)| format!("{maker} {lens}")),
             "focus_m": match self.meta.focus_m {
@@ -935,7 +1007,7 @@ impl Development {
             },
             // Null when not asked for; false when the sensor is not one it
             // knows (not a 2 x 2 Bayer mosaic).
-            "deep_denoise": self.deep_denoise.map(|n| n.is_some()),
+            "deep_denoise": self.deep_asked.then_some(self.meta.denoised.is_some()),
         })
     }
 }
@@ -1094,6 +1166,20 @@ mod tests {
         assert!((ratio - 1.0).abs() < 0.1, "{ratio}");
     }
 
+    /// And that of a file with a picture of its camera's is as bright as that is.
+    #[test]
+    fn the_before_is_as_bright_as_the_cameras_picture() {
+        let mut dev = development();
+        for ev in [0.7, 3.1] {
+            let mut shown = dev.linear.clone();
+            shown.scale(f32::exp2(ev));
+            grade::filmic(&mut shown);
+            dev.match_camera(&kit::thumbnail(&shown, 64));
+            let found = dev.camera_ev.unwrap();
+            assert!((found - ev).abs() < 0.1, "{found} for {ev}");
+        }
+    }
+
     /// The 100 % view of an HDR picture is a piece of the HDR export.
     #[test]
     fn an_hdr_piece_is_a_piece_of_the_hdr_picture() {
@@ -1232,6 +1318,24 @@ mod tests {
         let chosen = Settings { lens: "30mm F2.8 DN".into(), ..Settings::default() };
         assert_eq!(found(&mut dev, &chosen), "Someone 30mm F2.8 DN");
         assert_eq!(dev.describe()["lens_choices"].as_array().unwrap().len(), 2);
+    }
+
+    /// A file comes out at the size asked for, whatever is kept of the frame, or at
+    /// all the pixels there are.
+    #[test]
+    fn a_file_is_the_size_asked_for() {
+        let mut dev = Development::from_frame("test", Image::new(600, 400), Meta::default(),
+                                              Vec::new(), None);
+        for (framing, most) in [(json!({}), 600), (json!({"angle": 3.0}), 600),
+                                (json!({"crop": [0.1, 0.2, 0.61, 0.47]}), 366),
+                                (json!({"crop": [0.3, 0.3, 0.2, 0.2]}), 120)] {
+            let s = Settings::from_json(&json!({"framing": framing}));
+            for e in [37, 101, 250, 2000] {
+                let (img, _) = dev.render(&s, Some(dev.edge_for(&s, e)), true, None);
+                let long = img.w.max(img.h);
+                assert!(long == e || (e > long && long.abs_diff(most) < 25), "{framing} {e}: {long}");
+            }
+        }
     }
 
     /// Each toggle reports what its own stage did, not a neighbour's.

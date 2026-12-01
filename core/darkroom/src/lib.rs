@@ -63,14 +63,17 @@ pub fn open_denoised(name: &str, bytes: &[u8], lenses: Option<&Lenses>,
     if bytes.is_empty() {
         return Err(DecodeError::undecodable("empty file"));
     }
-    let opened = models::with("denoiser", |net| {
-        let denoiser = lumiraw_core::decode::Denoiser { net, progress };
-        lumiraw_core::develop::Development::open_with(name, bytes, lenses.map(|l| &l.0), Some(denoiser))
-    });
-    match opened {
-        Ok(dev) => dev.map(Photo::new),
-        Err(why) => Err(DecodeError::undecodable(why)),
-    }
+    with_denoiser(progress, |d| {
+        lumiraw_core::develop::Development::open_with(name, bytes, lenses.map(|l| &l.0), Some(d))
+    }).map(Photo::new)
+}
+
+/// Decode something with the `denoiser` network.
+fn with_denoiser<T>(progress: &mut dyn FnMut(f32),
+                    f: impl FnOnce(lumiraw_core::decode::Denoiser) -> Result<T, DecodeError>)
+                    -> Result<T, DecodeError> {
+    models::with("denoiser", |net| f(lumiraw_core::decode::Denoiser { net, progress }))
+        .map_err(DecodeError::undecodable)?
 }
 
 /// A small picture of a raw file, from the JPEG the camera embedded in it,

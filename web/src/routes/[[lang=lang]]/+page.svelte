@@ -64,7 +64,6 @@
    *  One step in the history like any other, so it can be undone. */
   function startOver() {
     app.settings = defaultSettings();
-    app.settings.framing.within = app.info?.covered ?? null;
     app.restored = false;
   }
 

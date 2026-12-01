@@ -73,7 +73,9 @@ fn json_at(ptr: *const u8, len: usize) -> serde_json::Value {
 }
 
 fn edit_at(ptr: *const u8, len: usize) -> Edit {
-    Edit::from_json(&json_at(ptr, len))
+    let mut edit = Edit::from_json(&json_at(ptr, len));
+    with_photo(|photo| photo.fit(&mut edit));
+    edit
 }
 
 /// A string the page passed, as UTF-8 (lossily: a file name is not worth
@@ -432,7 +434,7 @@ pub extern "C" fn ar_exposure(ptr: *const u8, len: usize) -> i32 {
 #[no_mangle]
 pub extern "C" fn ar_merge_dng(now_ptr: *const u8, now_len: usize) -> i32 {
     let now = text_at(now_ptr, now_len);
-    match with_photo(|photo| photo.dng(Some(&now).filter(|s| !s.is_empty()).map(|s| s.as_str()))) {
+    match with_photo(|photo| photo.dng((!now.is_empty()).then_some(now.as_str()))) {
         Some(bytes) => {
             BYTES.with(|b| *b.borrow_mut() = bytes);
             0

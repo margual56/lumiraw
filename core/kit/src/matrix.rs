@@ -35,6 +35,10 @@ macro_rules! matrix3 {
                 Matrix3(o)
             }
 
+            pub fn transpose(&self) -> Self {
+                Matrix3(std::array::from_fn(|i| std::array::from_fn(|j| self.0[j][i])))
+            }
+
             /// The inverse, or `None` when the determinant's size is below
             /// `singular_below` (pass 0.0 for a matrix known to be invertible).
             pub fn inverse(&self, singular_below: $t) -> Option<Self> {

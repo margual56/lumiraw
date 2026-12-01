@@ -44,6 +44,8 @@ pub struct Meta {
     /// The part of a merged frame that every one of its frames covers, where that
     /// is not all of it.
     pub covered: Option<crate::geometry::Rect>,
+    /// Whether the frame is several stitched, each with its own lens corrected.
+    pub stitched: bool,
 }
 
 pub struct Decoded {

@@ -113,6 +113,18 @@ pub struct Region {
     pub full_h: usize,
 }
 
+/// A frame with its lens corrected, for stitching.
+pub(crate) fn lens_corrected(mut frame: crate::merge::Frame, db: Option<&Database>)
+                             -> crate::merge::Frame {
+    if let Some(lens) = find_lens(db, &frame.meta) {
+        if !frame.meta.shading_evened {
+            lensdb::apply_vignetting(&mut frame.linear, &lens);
+        }
+        frame.linear = lensdb::apply_geometry(&frame.linear, &lens, true, true).0;
+    }
+    frame
+}
+
 impl Region {
     /// Where the piece is, as the interface takes it.
     pub fn place(&self) -> Value {
@@ -236,6 +248,9 @@ impl Development {
     /// The mount whose lenses `db` would need to find this photograph's lens;
     /// see `Database::missing_mount`.
     pub fn missing_mount(&self, db: &Database) -> Option<String> {
+        if self.meta.stitched {
+            return None;
+        }
         db.missing_mount(&self.meta.make, &self.meta.model)
     }
 
@@ -668,6 +683,10 @@ impl Development {
 /// The lens in the database, by the maker's lens number first and its name
 /// second, or failing both the corrections the camera wrote into the file.
 fn find_lens(db: Option<&Database>, meta: &Meta) -> Option<LensMatch> {
+    // Frames stitched together had their lenses corrected one by one.
+    if meta.stitched {
+        return None;
+    }
     let (f, a, d) = (meta.focal_mm, meta.aperture, focus_distance(meta));
     let found = db.and_then(|db| {
         meta.lens_identified.as_ref()
@@ -694,6 +713,9 @@ fn camera_lens(db: Option<&Database>, meta: &Meta) -> Option<LensMatch> {
 
 /// The camera and the calibrated lenses of its mount, on their own.
 fn mount_lenses(db: &Database, meta: &Meta) -> Option<Database> {
+    if meta.stitched {
+        return None;
+    }
     let camera = db.find_camera(&meta.make, &meta.model)?.clone();
     let lenses = db.lenses_for(&meta.make, &meta.model);
     (!lenses.is_empty()).then(|| Database { cameras: vec![camera], lenses, mounts: None })

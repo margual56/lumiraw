@@ -576,7 +576,7 @@ export default {
   'merge.uncovered': 'El {percent} de la imagen estaba demasiado oscuro o claro en todas las tomas. Otra exposición lo recogería.',
   'merge.develop': 'Revelar esta imagen',
   'merge.dng': 'Guardar como DNG',
-  'merge.dngHint': 'El DNG guarda la fusión sin revelar, con todo su rango, y aquí se abre tal como está ahora. Ocupa unos 6 MB por megapíxel.',
+  'merge.dngHint': 'El DNG guarda la fusión sin revelar, con todo su rango, y puedes volver a abrirlo aquí. Ocupa unos 6 MB por megapíxel.',
   'merge.again': 'Fusionar otro horquillado',
   'merge.mode': 'Cómo combinarlas',
   'merge.mode.hdr': 'Fusión de exposiciones',

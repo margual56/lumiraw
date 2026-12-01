@@ -577,7 +577,7 @@ export default {
   'merge.uncovered': '{percent} of the picture was too dark or bright in every frame. Another exposure would catch it.',
   'merge.develop': 'Develop this picture',
   'merge.dng': 'Save as DNG',
-  'merge.dngHint': 'The DNG keeps the merge undeveloped, with its full range, and opens here as it is now. About 6 MB a megapixel.',
+  'merge.dngHint': 'The DNG keeps the merge undeveloped, with its full range, and can be opened here again. About 6 MB per megapixel.',
   'merge.again': 'Merge another bracket',
   'merge.mode': 'How to combine them',
   'merge.mode.hdr': 'Exposure merge',

@@ -17,7 +17,7 @@
   let mode = $state('hdr');
   const stacking = $derived(mode !== 'hdr');
   // A panorama is gathered as a stack is, and is not called one.
-  const words = (m) => (m === 'pano' ? 'merge.pano' : 'merge.stack');
+  const words = (m) => (m === 'hdr' ? 'merge' : m === 'pano' ? 'merge.pano' : 'merge.stack');
 
   /** One entry per frame, in the order it was added. In the exposure merge
    *  the module holds them in this same order. */
@@ -88,6 +88,8 @@
     || a.name.localeCompare(b.name, undefined, { numeric: true });
   const ordered = $derived([...frames].sort(stacking ? byShot : byExposure));
   const reference = $derived(ordered.length ? ordered[Math.floor(ordered.length / 2)] : null);
+  // A panorama's frames are all alike to it.
+  const marked = $derived(mode === 'pano' ? null : reference);
   const range = $derived(ordered.length > 1
     ? Math.log2(ordered[ordered.length - 1].exposure / ordered[0].exposure)
     : 0);
@@ -231,7 +233,7 @@
     result = null;
     const feed = [reference, ...ordered.filter((f) => f !== reference)];
     app.busy = true;
-    app.busyKey = 'busy.stack';
+    app.busyKey = mode === 'pano' ? 'busy.pano' : 'busy.stack';
     app.busyParams = {};
     try {
       await api.stackBegin(mode, align);
@@ -240,7 +242,8 @@
                          params: { n: k + 1, total: feed.length, file: frame.name } };
         await api.stackAdd(frame.file);
       }
-      app.progress = { fraction: feed.length / (feed.length + 1), code: 'stacking' };
+      app.progress = { fraction: feed.length / (feed.length + 1),
+                       code: mode === 'pano' ? 'stitching' : 'stacking' };
       const info = await api.stackFinish();
       const names = (f) => f.frames.map((i) => feed[i]?.name).filter(Boolean).join(', ');
       result = {
@@ -365,7 +368,7 @@
       <p class="lead">{t(stacking ? `merge.stack.lead.${mode}` : 'merge.lead')}</p>
 
       <details class="how">
-        <summary>{t(stacking ? `${words(mode)}.how.title` : 'merge.how.title')}</summary>
+        <summary>{t(`${words(mode)}.how.title`)}</summary>
         <p>{t(stacking ? `merge.stack.how.${mode}` : 'merge.how.body')}</p>
       </details>
 
@@ -388,9 +391,9 @@
         />
         <strong>
           <span class="on-hover">{frames.length ? t('merge.dropMore')
-            : t(stacking ? `${words(mode)}.drop` : 'merge.drop')}</span>
+            : t(`${words(mode)}.drop`)}</span>
           <span class="on-touch">{frames.length ? t('merge.dropMore.touch')
-            : t(stacking ? `${words(mode)}.drop.touch` : 'merge.drop.touch')}</span>
+            : t(`${words(mode)}.drop.touch`)}</span>
         </strong>
         <span>{t(stacking ? `merge.stack.formats.${mode}` : 'merge.formats')}</span>
       </label>
@@ -435,16 +438,16 @@
 
         <section class="panel">
           <div class="flex items-center justify-between">
-            <h2>{t(stacking ? `${words(mode)}.frames` : 'merge.frames')}</h2>
+            <h2>{t(`${words(mode)}.frames`)}</h2>
             <button class="ghost small" onclick={clear}>{t('merge.clear')}</button>
           </div>
           <ul class="frames">
             {#each ordered as frame, k (frame.uid)}
-              <li class:is-reference={frame === reference && mode !== 'pano'}>
+              <li class:is-reference={frame === marked}>
                 <span class="stops">{stacking ? `${k + 1}` : `${signed(stopsOf(frame), 1)} EV`}</span>
                 <span class="name">
                   {frame.name}
-                  {#if frame === reference && mode !== 'pano'}<em>{t('merge.reference')}</em>{/if}
+                  {#if frame === marked}<em>{t('merge.reference')}</em>{/if}
                   {#if !stacking && dialIgnored.has(frames.indexOf(frame))}
                     <em class="warn" title={t('merge.unhonouredWhy')}>
                       {t('merge.dialled', { ev: signed(frame.exposure_comp ?? 0, 1) })}
@@ -490,15 +493,15 @@
         </section>
 
         <section class="panel">
-          {#if mode !== 'pano'}<h2>{t('merge.options')}</h2>{/if}
           {#if mode !== 'pano'}
-          <label class="option flex items-start gap-2.5">
-            <input type="checkbox" bind:checked={align} />
-            <span>
-              <strong>{t('merge.align')}</strong>
-              <small>{t(stacking ? `merge.stack.alignHint.${mode}` : 'merge.alignHint')}</small>
-            </span>
-          </label>
+            <h2>{t('merge.options')}</h2>
+            <label class="option flex items-start gap-2.5">
+              <input type="checkbox" bind:checked={align} />
+              <span>
+                <strong>{t('merge.align')}</strong>
+                <small>{t(stacking ? `merge.stack.alignHint.${mode}` : 'merge.alignHint')}</small>
+              </span>
+            </label>
           {/if}
           {#if !stacking}
           <label class="option flex items-start gap-2.5">
@@ -544,7 +547,7 @@
             disabled={frames.length < 2 || app.busy}
             onclick={run}
           >{app.busy
-              ? t(stacking ? `${words(mode)}.running` : 'merge.running')
+              ? t(`${words(mode)}.running`)
               : stacking
                 ? t(`merge.stack.run.${mode}`, { count: frames.length })
                 : split

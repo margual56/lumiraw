@@ -48,9 +48,9 @@ pub struct Development {
     graded_hdr: Option<Graded>,
     /// The sky and subject masks found for a framing, keyed on it.
     masks: Option<(String, crate::masks::Masks)>,
-    /// Whether deep noise reduction was asked for when the file was opened,
-    /// and what it measured if it could run.
-    deep_denoise: Option<Option<crate::denoise::Noise>>,
+    /// Whether deep noise reduction was asked for when the file was opened;
+    /// `Meta::denoised` says if it could run.
+    deep_asked: bool,
     /// How far the camera brightened its own picture of this, in stops; see
     /// `match_camera`.
     camera_ev: Option<f32>,
@@ -113,13 +113,6 @@ pub struct Region {
     pub full_h: usize,
 }
 
-impl Development {
-    /// The frame as a DNG; see `dng`.
-    pub fn dng(&self, modified: Option<&str>) -> Vec<u8> {
-        crate::dng::write(&self.linear, &self.meta, &self.exif, modified)
-    }
-}
-
 impl Region {
     /// Where the piece is, as the interface takes it.
     pub fn place(&self) -> Value {
@@ -136,6 +129,9 @@ fn region_margin(long: usize) -> usize {
 
 /// The largest picture that is kept, and decided on its own.
 const KEPT_MOST: usize = 4000;
+
+/// How many values the pictures kept may come to: two of the largest there are.
+const CACHE_MOST: usize = 2 * KEPT_MOST * KEPT_MOST * 3;
 
 /// Whether a picture of this size is kept to be looked at again. A larger one is
 /// developed as a full-size one is: there is no room for two.
@@ -159,10 +155,9 @@ impl Development {
                      denoiser: Option<decode::Denoiser>) -> Result<Development, decode::DecodeError> {
         let asked = denoiser.is_some();
         let d = decode::decode(bytes, denoiser)?;
-        let denoised = d.meta.denoised;
         let mut dev = Self::from_frame(filename, d.img, d.meta, decode::collect_exif(bytes), db);
         dev.saturation = d.saturation;
-        dev.deep_denoise = asked.then_some(denoised);
+        dev.deep_asked = asked;
         Ok(dev)
     }
 
@@ -210,7 +205,7 @@ impl Development {
             graded: None,
             graded_hdr: None,
             masks: None,
-            deep_denoise: None,
+            deep_asked: false,
             camera_ev: None,
             saturation: Vec::new(),
         }
@@ -258,6 +253,11 @@ impl Development {
         chosen.or_else(|| self.lens_match.clone())
     }
 
+    /// The frame as a DNG; see `dng`.
+    pub fn dng(&self, modified: Option<&str>) -> Vec<u8> {
+        crate::dng::write(&self.linear, &self.meta, &self.exif, modified)
+    }
+
     pub fn width(&self) -> usize {
         self.linear.w
     }
@@ -279,8 +279,10 @@ impl Development {
         // Borrowed until a stage has to write to it, so a full-size frame
         // is only copied when nothing else makes a new one.
         let mut src = match self.working_edge(s, long_edge, crop) {
-            None => Cow::Borrowed(&self.linear),
-            Some(e) => Cow::Owned(kit::thumbnail(&self.linear, e)),
+            Some(e) if e < self.linear.w.max(self.linear.h) => {
+                Cow::Owned(kit::thumbnail(&self.linear, e))
+            }
+            _ => Cow::Borrowed(&self.linear),
         };
         // What a merged bracket's frames vouched for, read off its own values
         // before the lens moves them, and then moved with them.
@@ -331,7 +333,8 @@ impl Development {
         let src = src.into_owned();
         let marks = marks.map(|mk| grade::Vouched::from_marks(&self.moved(mk, s, crop)));
         if keeps(long_edge) {
-            if self.cache.len() > 6 {
+            let held = self.cache.iter().map(|c| c.1.d.len()).sum::<usize>() + src.d.len();
+            if self.cache.len() > 6 || held > CACHE_MOST {
                 self.cache.clear();
             }
             self.cache.push((key, src.clone(), eff, infos.clone(), marks.clone()));
@@ -585,15 +588,15 @@ impl Development {
         // Rounded on the way, the crop of a frame that size may be a pixel or two
         // off what was asked for.
         let exact = (wanted.saturating_sub(4)..wanted + 8).min_by_key(|at| {
-            let size = |v: usize| ((v as f64 * *at as f64 / native as f64).round() as usize).max(1);
-            (geometry::kept_edge(size(w), size(h), &s.framing).abs_diff(e), at.abs_diff(wanted))
+            let (w, h) = kit::thumbnail_size(w, h, *at);
+            (geometry::kept_edge(w, h, &s.framing).abs_diff(e), at.abs_diff(wanted))
         });
-        Some(exact.unwrap_or(wanted).clamp(e, CROP_ROOM * e))
+        Some(exact.expect("some sizes to try").clamp(e, CROP_ROOM * e))
     }
 
     /// The `long_edge` to ask for, for a picture to come out at `e` however little
-    /// of the frame the crop keeps, as far as there are pixels for it: for a file,
-    /// which is worth developing more of the frame than `CROP_ROOM` allows.
+    /// of the frame the crop keeps, as far as there are pixels for it. Previews
+    /// stay within `CROP_ROOM`; a file does not.
     pub fn edge_for(&self, s: &Settings, e: usize) -> usize {
         let native = self.linear.w.max(self.linear.h);
         let kept = geometry::kept_edge(self.linear.w, self.linear.h, &s.framing).max(1);
@@ -1004,7 +1007,7 @@ impl Development {
             },
             // Null when not asked for; false when the sensor is not one it
             // knows (not a 2 x 2 Bayer mosaic).
-            "deep_denoise": self.deep_denoise.map(|n| n.is_some()),
+            "deep_denoise": self.deep_asked.then_some(self.meta.denoised.is_some()),
         })
     }
 }

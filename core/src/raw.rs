@@ -79,8 +79,8 @@ pub struct Raw {
     /// What a DNG evens its lens's shading out with, over its active area: x, y,
     /// width and height.
     gains: Vec<GainMap>,
-    /// DNGPrivateData, in which a merge's own DNG says what it is.
-    private: Vec<u8>,
+    /// What a merge's own DNG says of it.
+    pub merged: Option<crate::dng::Kept>,
     active: (usize, usize, usize, usize),
 }
 
@@ -107,7 +107,7 @@ impl Raw {
             black: BlackPattern { levels: vec![black], w: 1, h: 1, cpp: 1 },
             white: vec![white],
             gains: Vec::new(),
-            private: Vec::new(),
+            merged: None,
             active: (0, 0, width, height),
         }
     }
@@ -145,11 +145,6 @@ impl Raw {
         let (x0, y0, w, h) = self.active;
         let (Some(x), Some(y)) = (x.checked_sub(x0), y.checked_sub(y0)) else { return 1.0 };
         self.gains.iter().filter_map(|m| m.at(x, y, c, w, h)).product()
-    }
-
-    /// What a file that is a merge this application wrote says of it.
-    pub fn merged(&self) -> Option<crate::dng::Kept> {
-        crate::dng::Kept::read(&self.private).filter(|_| self.cpp == 3)
     }
 
     /// Whether the file's gain maps differ enough over the frame to be its lens's.
@@ -301,7 +296,7 @@ fn take_black_deltas(data: &mut [f32], row: usize, cpp: usize, (x0, y0): (usize,
 
 pub fn load(bytes: &[u8]) -> Result<Raw, DecodeError> {
     let source = RawSource::new_from_slice(bytes);
-    let raw = rawler::decode(&source, &RawDecodeParams::default()).map_err(|e| match e {
+    let mut raw = rawler::decode(&source, &RawDecodeParams::default()).map_err(|e| match e {
         // With no camera named, the decoder did not recognise the file as a
         // raw at all, and "your camera is not supported" would be a guess.
         RawlerError::Unsupported { what, make, .. } if make.trim().is_empty() => {
@@ -342,9 +337,9 @@ pub fn load(bytes: &[u8]) -> Result<Raw, DecodeError> {
         }
     };
 
-    let mut data: Vec<f32> = match &raw.data {
-        RawImageData::Integer(v) => v.iter().map(|x| *x as f32).collect(),
-        RawImageData::Float(v) => v.clone(),
+    let mut data: Vec<f32> = match std::mem::replace(&mut raw.data, RawImageData::Float(Vec::new())) {
+        RawImageData::Integer(v) => v.into_iter().map(f32::from).collect(),
+        RawImageData::Float(v) => v,
     };
     let active = raw.active_area.map_or((0, 0, raw.width, raw.height),
                                         |r| (r.p.x, r.p.y, r.d.w, r.d.h));
@@ -352,9 +347,9 @@ pub fn load(bytes: &[u8]) -> Result<Raw, DecodeError> {
     let tiff = GenericTiffReader::new_with_buffer(bytes, 0, 0, None).ok();
     let gains = tiff.as_ref().map(gain_maps).unwrap_or_default();
     let deltas = tiff.as_ref().map(black_deltas).unwrap_or_default();
-    let private = match tiff.as_ref().and_then(|t| value(t, DngTag::DNGPrivateData)) {
-        Some(Value::Byte(v)) => v.clone(),
-        _ => Vec::new(),
+    let merged = match tiff.as_ref().and_then(|t| value(t, DngTag::DNGPrivateData)) {
+        Some(Value::Byte(v)) if raw.cpp == 3 => crate::dng::Kept::read(v),
+        _ => None,
     };
     let lifted = take_black_deltas(&mut data, raw.width * raw.cpp, raw.cpp, origin,
                                    &deltas);
@@ -430,7 +425,7 @@ pub fn load(bytes: &[u8]) -> Result<Raw, DecodeError> {
         black,
         white,
         gains,
-        private,
+        merged,
         active,
     })
 }

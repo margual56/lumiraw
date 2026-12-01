@@ -52,12 +52,13 @@ pub struct Options {
 
 impl Options {
     pub fn new(mode: Mode, align: bool) -> Options {
-        Options { mode, align, budget: MEDIAN_BUDGET }
+        Options { mode, align, budget: HELD_MOST }
     }
 }
 
-/// What the median may keep: ten frames of 24 megapixels.
-const MEDIAN_BUDGET: usize = 1_500_000_000;
+/// How many bytes the frames a median or a panorama keeps may take: ten of 24
+/// megapixels.
+pub(crate) const HELD_MOST: usize = 1_500_000_000;
 
 /// How far a focus stack's frames are searched for a change of magnification,
 /// either way. Focus breathing is a few per cent on most lenses.
@@ -82,12 +83,32 @@ pub struct Added {
     pub stops: f32,
 }
 
+impl Added {
+    pub fn new(index: usize) -> Added {
+        Added { index, left_out: None, shift: (0, 0), scale: 1.0, stops: 0.0 }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Notes {
     /// How many frames went into the result.
     pub used: usize,
     pub added: Vec<Added>,
     pub findings: Vec<Finding>,
+}
+
+impl Notes {
+    /// A finding for each of these reasons that frames were left out for.
+    pub fn report(&mut self, codes: &[&'static str]) {
+        for code in codes {
+            let frames: Vec<usize> = self.added.iter()
+                .filter(|a| a.left_out == Some(code)).map(|a| a.index).collect();
+            if !frames.is_empty() {
+                let value = if *code == "stack_memory" { self.used as f32 } else { 0.0 };
+                self.findings.push(Finding::new(code, frames, value));
+            }
+        }
+    }
 }
 
 /// The first frame, which every other is lined up with and scaled to.
@@ -136,7 +157,7 @@ impl Stacker {
 
     /// Line a frame up and fold it in, or say why it was left out.
     fn place(&mut self, mut frame: Frame, index: usize) -> Added {
-        let mut added = Added { index, left_out: None, shift: (0, 0), scale: 1.0, stops: 0.0 };
+        let mut added = Added::new(index);
         let mut image = std::mem::replace(&mut frame.linear, Image::new(0, 0));
         let Some(reference) = &self.reference else {
             self.reference = Some(Reference {
@@ -304,14 +325,7 @@ impl Stacker {
             }
             Fold::Focus { pyramid } => out = pyramid.collapse(),
         }
-        for code in ["no_correspondence", "stack_size", "stack_memory"] {
-            let frames: Vec<usize> = notes.added.iter()
-                .filter(|a| a.left_out == Some(code)).map(|a| a.index).collect();
-            if !frames.is_empty() {
-                let value = if code == "stack_memory" { notes.used as f32 } else { 0.0 };
-                notes.findings.push(Finding { code, frames, value });
-            }
-        }
+        notes.report(&["no_correspondence", "stack_size", "stack_memory"]);
         Ok((out, reference.frame, notes))
     }
 }

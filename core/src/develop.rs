@@ -114,11 +114,14 @@ pub struct Region {
 }
 
 /// A frame with its lens corrected, for stitching.
-pub fn lens_corrected(mut frame: crate::merge::Frame, db: Option<&Database>) -> crate::merge::Frame {
-    let linear = std::mem::replace(&mut frame.linear, Image::new(0, 0));
-    let mut dev = Development::from_frame("", linear, frame.meta, Vec::new(), db);
-    frame.linear = dev.corrected(&Settings::default(), None, false, &mut None).0;
-    frame.meta = dev.meta;
+pub(crate) fn lens_corrected(mut frame: crate::merge::Frame, db: Option<&Database>)
+                             -> crate::merge::Frame {
+    if let Some(lens) = find_lens(db, &frame.meta) {
+        if !frame.meta.shading_evened {
+            lensdb::apply_vignetting(&mut frame.linear, &lens);
+        }
+        frame.linear = lensdb::apply_geometry(&frame.linear, &lens, true, true).0;
+    }
     frame
 }
 
@@ -195,8 +198,6 @@ impl Development {
                       exif: Vec<crate::exif::Entry>, db: Option<&Database>) -> Development {
         let (w, h) = (linear.w, linear.h);
         let crop_factor = db.and_then(|db| db.find_camera(&meta.make, &meta.model)).map(|c| c.crop);
-        // Frames stitched together had their lenses corrected one by one.
-        let db = db.filter(|_| !meta.stitched);
         let lens_match = find_lens(db, &meta);
         let lenses = db.and_then(|db| mount_lenses(db, &meta));
         let prof = profile::derive(&meta, w, h, crop_factor);
@@ -226,9 +227,6 @@ impl Development {
     /// opened (the web app loads a mount's lenses once a photograph says which
     /// it needs).
     pub fn use_lenses(&mut self, db: &Database) {
-        if self.meta.stitched {
-            return;
-        }
         let found = find_lens(Some(db), &self.meta);
         let lenses = mount_lenses(db, &self.meta);
         let which = |m: &Option<LensMatch>| m.as_ref().map(|m| (m.source(), m.entry.model.clone()));
@@ -685,6 +683,7 @@ impl Development {
 /// The lens in the database, by the maker's lens number first and its name
 /// second, or failing both the corrections the camera wrote into the file.
 fn find_lens(db: Option<&Database>, meta: &Meta) -> Option<LensMatch> {
+    // Frames stitched together had their lenses corrected one by one.
     if meta.stitched {
         return None;
     }
@@ -714,6 +713,9 @@ fn camera_lens(db: Option<&Database>, meta: &Meta) -> Option<LensMatch> {
 
 /// The camera and the calibrated lenses of its mount, on their own.
 fn mount_lenses(db: &Database, meta: &Meta) -> Option<Database> {
+    if meta.stitched {
+        return None;
+    }
     let camera = db.find_camera(&meta.make, &meta.model)?.clone();
     let lenses = db.lenses_for(&meta.make, &meta.model);
     (!lenses.is_empty()).then(|| Database { cameras: vec![camera], lenses, mounts: None })

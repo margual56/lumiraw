@@ -603,7 +603,7 @@ pub extern "C" fn ar_merge_finish(align: i32, deghost: f32) -> i32 {
 
 // -- a stack ---------------------------------------------------------------
 
-/// Start a stack, dropping any other: `mode` is mean, median, lighten or focus.
+/// Start a stack, dropping any other: `mode` is mean, median, lighten, focus or pano.
 #[no_mangle]
 pub extern "C" fn ar_stack_begin(mode_ptr: *const u8, mode_len: usize, align: i32) -> i32 {
     let code = text_at(mode_ptr, mode_len);
@@ -633,12 +633,9 @@ pub extern "C" fn ar_lens_needed(ptr: *const u8, len: usize) {
 pub extern "C" fn ar_stack_add(name_ptr: *const u8, name_len: usize, ptr: *const u8,
                                len: usize) -> i32 {
     let name = text_at(name_ptr, name_len);
-    let added = STACK.with(|s| match s.borrow_mut().as_mut() {
-        Some(stack) => Some(LENSES.with(|l| {
-            stack.add(&name, unsafe { slice(ptr, len) }, l.borrow().as_ref())
-        })),
-        None => None,
-    });
+    let added = STACK.with(|s| s.borrow_mut().as_mut().map(|stack| LENSES.with(|l| {
+        stack.add(&name, unsafe { slice(ptr, len) }, l.borrow().as_ref())
+    })));
     match added {
         Some(Ok(a)) => {
             set_json(crate::stack::added_json(&a));

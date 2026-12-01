@@ -2,7 +2,6 @@
 //! the brightest, or the sharpest of each part; or several side by side, stitched.
 
 use crate::{DecodeError, Lenses, Photo};
-use lumiraw_core::develop::lens_corrected;
 use lumiraw_core::merge::Frame;
 use lumiraw_core::pano::Stitcher;
 use lumiraw_core::stack::{Added, Mode, Notes, Options, Stacker};
@@ -33,24 +32,18 @@ impl Stack {
         let frame = Frame::open(name, bytes)?;
         Ok(match self {
             Stack::Fold(stack) => stack.add(frame),
-            Stack::Panorama(pano) => pano.add(lens_corrected(frame, lenses.map(|l| &l.0))),
+            Stack::Panorama(pano) => pano.add(frame, lenses.map(|l| &l.0)),
         }.clone())
     }
 
     /// The stacked photograph, ready to develop. The page reports the
     /// progress, frame by frame, so this does not.
     pub fn finish(self, lenses: Option<&Lenses>) -> Result<(Photo, Value), String> {
-        let (image, reference, notes, code, done) = match self {
-            Stack::Fold(stack) => {
-                let code = stack.mode().code();
-                let (image, reference, notes) = stack.finish()?;
-                (image, reference, notes, code, "stacked")
-            }
-            Stack::Panorama(pano) => {
-                let (image, reference, notes) = pano.finish()?;
-                (image, reference, notes, PANORAMA, "stitched")
-            }
+        let (code, done, stacked) = match self {
+            Stack::Fold(stack) => (stack.mode().code(), "stacked", stack.finish()),
+            Stack::Panorama(pano) => (PANORAMA, "stitched", pano.finish()),
         };
+        let (image, reference, notes) = stacked?;
         let photo = Photo::from_merge(&format!("{} ({done})", reference.name), image,
                                       reference.meta, reference.exif, lenses);
         Ok((photo, notes_json(code, &notes)))

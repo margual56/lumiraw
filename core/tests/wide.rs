@@ -4,6 +4,7 @@ mod common;
 use common::*;
 use lumiraw_core::decode::Meta;
 use lumiraw_core::grade::Settings;
+use lumiraw_core::icc;
 use lumiraw_core::output::{self, Space};
 
 const EDGE: Option<usize> = Some(400);
@@ -41,8 +42,12 @@ fn what_both_hold_is_the_same_and_what_only_p3_does_is_kept() {
 fn a_p3_file_carries_its_profile() {
     let img = kit::Image::filled(32, 32, [0.2, 0.4, 0.1]);
     for fmt in ["png8", "png16", "jpeg", "tiff"] {
-        let (p3, srgb) = (output::save_in(&img, fmt, 92, &[], None, Space::P3).unwrap(),
-                          output::save_in(&img, fmt, 92, &[], None, Space::Srgb).unwrap());
-        assert_ne!(p3, srgb, "{fmt}");
+        let has = |bytes: &[u8], part: &[u8]| bytes.windows(part.len()).any(|w| w == part);
+        // A PNG's profile is compressed.
+        let profile = if fmt.starts_with("png") { &b"iCCP"[..] } else { icc::display_p3_bytes() };
+        for (space, carries) in [(Space::P3, true), (Space::Srgb, false)] {
+            let bytes = output::save_in(&img, fmt, 92, &[], None, space).unwrap();
+            assert_eq!(has(&bytes, profile), carries, "{fmt}");
+        }
     }
 }

@@ -1,9 +1,7 @@
 //! Several exposures of one scene, merged into one photograph with more range.
 
-use crate::{DecodeError, Finding, Lenses, MergeNotes, MergeOptions, Photo, Progress};
-use lumiraw_core::decode::Denoiser;
+use crate::{with_denoiser, DecodeError, Finding, Lenses, MergeNotes, MergeOptions, Photo, Progress};
 use lumiraw_core::merge::{self, Frame};
-use lumiraw_core::models;
 use serde_json::{json, Value};
 
 /// What was learned about a frame on adding it, for the interface's list.
@@ -49,9 +47,7 @@ impl Bracket {
     /// `open_denoised`.
     pub fn add_denoised(&mut self, name: &str, bytes: &[u8], progress: &mut dyn FnMut(f32))
                         -> Result<FrameInfo, DecodeError> {
-        let frame = models::with("denoiser", |net| {
-            Frame::open_with(name, bytes, Some(Denoiser { net, progress }))
-        }).map_err(DecodeError::undecodable)??;
+        let frame = with_denoiser(progress, |d| Frame::open_with(name, bytes, Some(d)))?;
         Ok(self.push(frame))
     }
 
@@ -132,7 +128,6 @@ pub fn notes_json(notes: &MergeNotes) -> Value {
         // What the deghosting was set to, so the interface can say so when
         // it was the merge rather than the photographer that chose it.
         "deghost_used": (notes.deghost_used * 100.0).round() / 100.0,
-        "covered": notes.covered,
         "uncovered": (notes.uncovered * 10000.0).round() / 10000.0,
         // What the photographer asked for, against what the frames turned
         // out to be. These differ when the camera ran out of shutter.

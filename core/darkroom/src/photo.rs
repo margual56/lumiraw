@@ -195,6 +195,11 @@ impl Photo {
         Ok((bytes, report, toggles))
     }
 
+    /// Keep an edit within the part of a merge that every frame covers.
+    pub fn fit(&self, edit: &mut Edit) {
+        edit.framing.within = edit.framing.within.or(self.dev.meta.covered);
+    }
+
     /// A merged frame as a DNG, undeveloped.
     pub fn dng(&self, modified: Option<&str>) -> Vec<u8> {
         self.dev.dng(modified)

@@ -70,10 +70,7 @@
     if (result && !result.stack) result = null;
     if (next === 'hdr' && frames.length) {
       result = null;
-      const files = frames;
-      frames = [];
-      await api.mergeReset().catch(() => {});
-      await decodeAll(files);
+      await decodeAgain();
     } else if (was === 'hdr') {
       await api.mergeReset().catch(() => {});
       findings = [];
@@ -165,14 +162,14 @@
   }
 
   /** Decode frames into the exposure merge, one at a time. */
-  async function decodeAll(entries, deep = false) {
+  async function decodeAll(entries, clean = false) {
     for (const { file } of entries) {
       app.busy = true;
       app.busyKey = 'busy.mergeAdd';
       app.busyParams = { file: file.name };
       try {
-        const info = await api.mergeAdd(file, { deep });
-        frames = [...frames, { ...info, file, deep, uid: ++uid }];
+        const info = await api.mergeAdd(file, { deep: clean });
+        frames = [...frames, { ...info, file, deep: clean, uid: ++uid }];
         await check();
       } catch (err) {
         error = errorText(err);
@@ -182,6 +179,15 @@
         app.progress = null;
       }
     }
+  }
+
+  /** The same frames decoded from the start, into an empty merge. */
+  async function decodeAgain(clean = false) {
+    await api.mergeReset();
+    const files = frames;
+    frames = [];
+    await decodeAll(files, clean);
+    return frames.length === files.length;
   }
 
   async function remove(index) {
@@ -259,13 +265,9 @@
     app.busyKey = 'busy.merge';
     app.busyParams = {};
     try {
-      // Read again, now that the bracket is settled: it takes a while a frame.
-      if (frames.some((f) => !!f.deep !== deep)) {
-        const files = frames;
-        frames = [];
-        await api.mergeReset();
-        await decodeAll(files, deep);
-        if (frames.length < files.length) return;
+      // Cleaned only once the bracket is settled: each frame takes up to a minute.
+      if (frames.some((f) => f.deep !== deep)) {
+        if (!await decodeAgain(deep)) return;
         app.busy = true;
         app.busyKey = 'busy.merge';
       }
@@ -298,8 +300,6 @@
     app.rollAt = -1;
     app.id = info.id;
     app.info = info;
-    // The edges not every frame covers are fitted out, until a crop is drawn.
-    app.settings.framing.within = info.covered ?? null;
     app.step = FRAME;
     app.message = '';
     goto(localized('/'));
@@ -596,7 +596,7 @@
             <li>{maxShift > 0
               ? t('merge.shifts', { pixels: maxShift })
               : t('merge.noShifts')}</li>
-            {#if result.merge.covered}<li>{t('merge.covered')}</li>{/if}
+            {#if result.covered}<li>{t('merge.covered')}</li>{/if}
             {#if result.merge.ghosted > 0}
               <li>{t('merge.ghosted', { percent: percent(result.merge.ghosted) })}</li>
             {/if}

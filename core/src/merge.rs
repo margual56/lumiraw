@@ -671,8 +671,8 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
 
     // What the sensor's own noise looks like in this frame, which is what the
     // deghosting threshold is denominated in.
-    // What deep noise reduction left is not noise, but no nearer the truth than
-    // the noise would let it be.
+    // After deep noise reduction the frame's own noise understates its error, so
+    // it is at least the noise measured before it.
     let k = shot_noise_constant(&frames[reference].linear)
         .max(frames[reference].meta.denoised.map_or(0.0, |n| n.gain.sqrt()));
     let moved = Moved { half_w: (w / 2).max(1), half_h: (h / 2).max(1), aside };

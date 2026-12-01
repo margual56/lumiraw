@@ -17,10 +17,10 @@
   let format = $state('jpeg');
   let quality = $state(92);
   // The long edge: one of SIZES, or 'other' and the one typed.
-  let size = $state('');
+  let size = $state(null);
   let typed = $state(null);
   const valid = $derived(size !== 'other' || (Number.isInteger(typed) && typed >= LEAST));
-  const maxSize = $derived(size === 'other' ? typed : Number(size) || null);
+  const maxSize = $derived(size === 'other' ? typed : size);
   let working = $state(false);
 
   const lossy = $derived(['jpeg', 'webp'].includes(chosen));
@@ -47,7 +47,7 @@
 
   // 1080 is what Instagram and most feeds show a picture at; anything larger
   // is resized again on their side, and less kindly.
-  const SIZES = ['', '4000', '2560', '1600', '1080'];
+  const SIZES = [null, 4000, 2560, 1600, 1080];
   const LEAST = 16;
 
   const kept = $derived(app.roll.filter((item) => item.keep).length);
@@ -175,7 +175,7 @@
       <select id="maxsize" bind:value={size}>
         {#each SIZES as px}
           <option value={px}>
-            {px ? t('download.px', { size: n(Number(px), 0) }) : t('download.full')}
+            {px ? t('download.px', { size: n(px, 0) }) : t('download.full')}
           </option>
         {/each}
         <option value="other">{t('download.other')}</option>

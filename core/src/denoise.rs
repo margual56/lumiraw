@@ -126,13 +126,18 @@ pub fn estimate_noise(packed: &[[f32; 4]], pw: usize, ph: usize) -> Noise {
         let mean = quiet.iter().map(|v| v.1.max(0.0)).sum::<f32>() / quiet.len() as f32;
         (mean, (b[b.len() / 10].0 / 0.76).max(1e-9), (b.len() as f32).min(400.0))
     }).collect();
-    // From under all of them: the least any says the noise could grow.
+    line_under(&points)
+}
+
+/// The noise whose line lies under points of brightness, variance and weight.
+fn line_under(points: &[(f32, f32, f32)]) -> Noise {
+    // Start below every band: the smallest slope any of them allows.
     let least = points.iter().filter(|p| p.0 > 0.0).map(|p| p.1 / p.0).fold(f32::MAX, f32::min);
     let mut line = if least < f32::MAX { (least, 0.0) } else { (0.0, 1e-6) };
     for _ in 0..20 {
         let (mut sw, mut sx, mut sy, mut sxx, mut sxy) = (0f64, 0f64, 0f64, 0f64, 0f64);
-        for (x, y, n) in &points {
-            // A variance is known to a share of itself.
+        for (x, y, n) in points {
+            // The error of a measured variance grows with it.
             let over = (y / (1.2 * (line.0 * x + line.1))).max(1.0);
             let w = (n / (y * y * over.powi(4))) as f64;
             let (x, y) = (*x as f64, *y as f64);
@@ -152,7 +157,6 @@ pub fn estimate_noise(packed: &[[f32; 4]], pw: usize, ph: usize) -> Noise {
         } else {
             (0.0, sy / sw)
         };
-        // Neither can be less than nothing.
         if floor < 0.0 {
             (gain, floor) = (sxy / sxx, 0.0);
         } else if gain < 0.0 {

@@ -194,19 +194,20 @@ function secondary() {
   return { w, h, pixels: new Uint8Array(memory.buffer, ptr, len).slice() };
 }
 
+/** In the module's own memory: to be copied before the next call into it. */
 function encodedBytes() {
   const ptr = wasm.ar_bytes_ptr();
   const len = wasm.ar_bytes_len();
-  return new Uint8Array(memory.buffer, ptr, len).slice();
+  return new Uint8Array(memory.buffer, ptr, len);
 }
 
 // Operations
-/** The call that adds a frame to a merge, likewise. */
-const adder = (deep) => (deep ? wasm.ar_merge_add_denoised : wasm.ar_merge_add);
-
 /** The open call for a photograph: with deep noise reduction on its mosaic,
  *  or without. */
 const opener = (deep) => (deep ? wasm.ar_open_denoised : wasm.ar_open);
+
+/** The call that adds a frame to a merge, likewise. */
+const adder = (deep) => (deep ? wasm.ar_merge_add_denoised : wasm.ar_merge_add);
 
 async function open({ name, buffer, deep = false }) {
   if (deep) await ensureModel('denoiser');
@@ -514,7 +515,7 @@ async function exportImage({ settings, format, quality, max_size, original_name,
     // not be saved under a .webp name.
     if (blob.type !== 'image/webp') throw new Error('this browser cannot encode WebP');
     if (info.exif) {
-      blob = await withExif(blob, encodedBytes(), w, h);
+      blob = await withExif(blob, encodedBytes().slice(), w, h);
     }
   } else {
     blob = new Blob([encodedBytes()], { type: info.mime });

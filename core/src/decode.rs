@@ -76,7 +76,7 @@ pub fn decode(bytes: &[u8], denoiser: Option<Denoiser>) -> Result<Decoded, Decod
     if meta.model.is_empty() {
         meta.model = raw.model.clone();
     }
-    if let Some(kept) = raw.merged() {
+    if let Some(kept) = raw.merged {
         let mut img = Image { w: raw.width, h: raw.height, d: raw.data };
         kept.restore(&mut img, &mut meta);
         return Ok(Decoded { img, meta, saturation: Vec::new() });
@@ -620,8 +620,8 @@ pub fn demosaic_any(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usize, 
     }
 }
 
-/// What Markesteijn's algorithm leaves undone all round, and a whole number of
-/// X-Trans patterns.
+/// The border Markesteijn's algorithm does not fill, rounded up to whole X-Trans
+/// patterns.
 const XTRANS_EDGE: usize = 18;
 
 /// Demosaic an X-Trans mosaic, with Markesteijn's algorithm, in square roots for
@@ -641,24 +641,22 @@ fn xtrans(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usize, h: usize) 
     let mut roots = Vec::with_capacity(pw * ph);
     for y in 0..ph {
         let row = &cfa.d[inside(y, y0, cfa.h) * cfa.w..][..cfa.w];
-        roots.extend(columns.iter().map(|x| {
-            let lifted = row[*x] + ROOT_FROM;
-            lifted.abs().sqrt().copysign(lifted)
-        }));
+        roots.extend(columns.iter().map(|x| root(row[*x] + ROOT_FROM)));
     }
     let roots = rawler::pixarray::PixF32::new_with(roots, pw, ph);
     let whole = Rect::new(Point::new(0, 0), Dim2::new(pw, ph));
-    let colour = XTransMarkesteijnDemosaic::new_pass_1()
+    let mut colour = XTransMarkesteijnDemosaic::new_pass_1()
         .demosaic(&roots, &pattern.shift(x0, y0), &Default::default(), whole);
     drop(roots);
-    let mut out = Image::new(w, h);
-    for (y, row) in out.px_mut().chunks_exact_mut(w).enumerate() {
-        let from = &colour.data[(y + XTRANS_EDGE) * pw + XTRANS_EDGE..][..w];
-        for (px, of) in row.iter_mut().zip(from) {
-            *px = of.map(|r| r * r.abs() - ROOT_FROM);
+    // Moved up over the border, in place: a large sensor leaves no room for two.
+    for y in 0..h {
+        let from = (y + XTRANS_EDGE) * pw + XTRANS_EDGE;
+        for x in 0..w {
+            colour.data[y * w + x] = colour.data[from + x].map(light);
         }
     }
-    out
+    colour.data.truncate(w * h);
+    Image { w, h, d: colour.data.into_flattened() }
 }
 
 /// Demosaic any RGB pattern, by colour difference.
@@ -746,7 +744,7 @@ pub fn demosaic_pattern(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usi
     out
 }
 
-/// How many times what is around it a hot photosite reads, and how far over it.
+/// A hot photosite reads this many times its surroundings, plus this much.
 const HOT_TIMES: f32 = 3.0;
 const HOT_OVER: f32 = 0.004;
 
@@ -759,8 +757,8 @@ fn mend_hot(cfa: &mut Plane, pattern: &CFA) -> usize {
         return 0;
     }
     let mut found = Vec::new();
-    // Whether each place of a row stands out from the four beside it, which turns
-    // nearly all away.
+    // Whether each place of a row stands out from the four beside it: a cheap test
+    // that rules nearly all of them out.
     let n = w - 4;
     let mut alone = vec![0u32; n];
     for y in 2..h.saturating_sub(2) {
@@ -801,6 +799,18 @@ const ROOT_FROM: f32 = 0.02;
 const STRIP: usize = 64;
 const REACH: usize = 6;
 
+/// The square root of a value lifted by `ROOT_FROM`, its sign kept.
+#[inline]
+fn root(v: f32) -> f32 {
+    v.abs().sqrt().copysign(v)
+}
+
+/// The value whose lifted square root this is.
+#[inline]
+fn light(root: f32) -> f32 {
+    root * root.abs() - ROOT_FROM
+}
+
 /// A Bayer mosaic to a picture. Green goes where it is missing along the rows or
 /// along the columns, whichever its difference from the other colour changes
 /// less along, and red and blue by their differences from it; in square roots,
@@ -828,7 +838,7 @@ pub fn demosaic(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usize, h: u
                 *v = from[*x] + ROOT_FROM;
             }
             for v in row.iter_mut() {
-                *v = v.abs().sqrt().copysign(*v);
+                *v = root(*v);
             }
         }
         strip_of.find_green(greens, bh);
@@ -851,7 +861,6 @@ pub fn demosaic(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usize, h: u
             }
             let (red, blue) = if phase[y & 1][1 - greens[y & 1]] == 0 { (&beside, &other) }
                               else { (&other, &beside) };
-            let light = |r: f32| r * r.abs() - ROOT_FROM;
             for (((px, r), g), b) in line.as_chunks_mut::<3>().0.iter_mut().zip(red).zip(green).zip(blue) {
                 *px = [light(*r), light(*g), light(*b)];
             }
@@ -1264,7 +1273,7 @@ mod tests {
     }
 
     /// A photosite alone in the dark is mended; a star, which lights those beside
-    /// it, a lamp, and noise are not.
+    /// it, and noise are not.
     #[test]
     fn a_hot_photosite_is_mended_and_a_star_is_not() {
         let cfa = CFA::new("RGGB");

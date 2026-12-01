@@ -96,10 +96,7 @@ export async function openFile(file, { roll = null, index = 0 } = {}) {
     }
     // A lens chosen for this camera and lens before, unless this file
     // remembers a choice of its own.
-    if (!own && !saved) {
-      app.settings.lens = rememberedLens(info);
-      app.settings.framing.within = info.covered ?? null;
-    }
+    if (!own && !saved) app.settings.lens = rememberedLens(info);
     app.id = info.id;
     app.info = info;
     app.rollAt = roll ? 0 : index;

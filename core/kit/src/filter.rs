@@ -100,13 +100,18 @@ fn resize<const C: usize>(src: &[f32], sw: usize, sh: usize, w: usize, h: usize)
 /// Small copy used for every statistic, so analysis cost is resolution
 /// independent and single hot pixels cannot swing a percentile.
 pub fn thumbnail(img: &Image, long_edge: usize) -> Image {
-    let scale = long_edge as f64 / img.w.max(img.h) as f64;
-    if scale >= 1.0 {
+    if long_edge >= img.w.max(img.h) {
         return img.clone();
     }
-    let w = ((img.w as f64 * scale).round() as usize).max(1);
-    let h = ((img.h as f64 * scale).round() as usize).max(1);
+    let (w, h) = thumbnail_size(img.w, img.h, long_edge);
     resize_rgb(img, w, h)
+}
+
+/// The size `thumbnail` makes a `w` by `h` picture.
+pub fn thumbnail_size(w: usize, h: usize, long_edge: usize) -> (usize, usize) {
+    let scale = (long_edge as f64 / w.max(h) as f64).min(1.0);
+    let size = |v: usize| ((v as f64 * scale).round() as usize).max(1);
+    (size(w), size(h))
 }
 
 // Blurs

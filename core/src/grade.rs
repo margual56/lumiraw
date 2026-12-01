@@ -2085,16 +2085,16 @@ mod tests {
         assert_eq!(Opening::fitting(-3.0, -4.0, -11.0, 1.0).gain, 0.0, "already open");
     }
 
-    /// The full-size picture is sharpened as it always was, and a smaller one
-    /// more, without a step between sizes.
+    /// A full-size picture gets no extra sharpening, and a smaller one more,
+    /// without a step between sizes.
     #[test]
     fn a_reduced_picture_is_sharpened_more() {
         assert_eq!(output_sharpening(1.0), 1.0);
         assert_eq!(output_sharpening(0.2), REDUCED_SHARPENING);
-        let mut last = f32::MAX;
-        for i in 0..=100 {
+        let mut last = output_sharpening(0.0);
+        for i in 1..=100 {
             let now = output_sharpening(i as f32 / 100.0);
-            assert!(now <= last && last - now < 0.02 || last == f32::MAX, "a step at {i}");
+            assert!(now <= last && last - now < 0.02, "a step at {i}");
             last = now;
         }
     }

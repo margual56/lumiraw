@@ -31,7 +31,7 @@ impl Kept {
         serde_json::from_slice(private.strip_prefix(OURS)?).ok()
     }
 
-    /// Put it back: the values as they were merged, and what was known of them.
+    /// Restore the merged values and what was known of them.
     pub fn restore(self, img: &mut Image, meta: &mut Meta) {
         img.scale(1.0 / self.scale);
         meta.bracket_stops = self.bracket_stops;
@@ -56,11 +56,11 @@ pub fn write(img: &Image, meta: &Meta, exif: &[Entry], modified: Option<&str>) -
         lens_identified: meta.lens_identified.clone(), embedded_lens: meta.embedded_lens.clone(),
         denoised: meta.denoised, shading_evened: meta.shading_evened,
     };
-    let private = [OURS, &serde_json::to_vec(&kept).unwrap_or_default()].concat();
+    let private = [OURS, &serde_json::to_vec(&kept).expect("plain data")].concat();
     let (w, h) = (img.w as u32, img.h as u32);
     let parts = |v: f32| ((v * 1e6).round() as i32, 1_000_000);
     // From XYZ, with the rows of the light the frame is already balanced to.
-    let matrix = kit::SRGB_TO_XYZ.inverse(1e-12).unwrap_or(kit::Mat3::IDENTITY);
+    let matrix = kit::SRGB_TO_XYZ.inverse(0.0).expect("invertible");
     let entries = |start: u32| {
         let own = [
             (0x00FE, Value::Long(vec![0])),                            // the picture itself
@@ -86,10 +86,9 @@ pub fn write(img: &Image, meta: &Meta, exif: &[Entry], modified: Option<&str>) -
             (0xC65A, Value::Short(vec![21])),                          // D65
             (PRIVATE_DATA, Value::Byte(private.clone())),
         ];
-        let others = exif.iter().filter(|e| e.ifd != Ifd::Primary
-                                        || !own.iter().any(|(tag, _)| *tag == e.tag));
-        own.iter().map(|(tag, v)| Entry::new(Ifd::Primary, *tag, v.clone()))
-            .chain(others.cloned()).collect::<Vec<_>>()
+        // `build` keeps the first of each tag.
+        own.into_iter().map(|(tag, v)| Entry::new(Ifd::Primary, tag, v))
+            .chain(exif.iter().cloned()).collect::<Vec<_>>()
     };
     let block = |start: u32| crate::exif::build(&entries(start), w, h, crate::SOFTWARE, modified);
     // Where the values start does not change how long what is before them is.

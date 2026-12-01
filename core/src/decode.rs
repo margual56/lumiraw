@@ -694,7 +694,7 @@ pub fn demosaic_pattern(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usi
     out
 }
 
-/// How many times what is around it a hot photosite reads, and how far over it.
+/// A hot photosite reads this many times its surroundings, plus this much.
 const HOT_TIMES: f32 = 3.0;
 const HOT_OVER: f32 = 0.004;
 
@@ -707,8 +707,8 @@ fn mend_hot(cfa: &mut Plane, pattern: &CFA) -> usize {
         return 0;
     }
     let mut found = Vec::new();
-    // Whether each place of a row stands out from the four beside it, which turns
-    // nearly all away.
+    // Whether each place of a row stands out from the four beside it: a cheap test
+    // that rules nearly all of them out.
     let n = w - 4;
     let mut alone = vec![0u32; n];
     for y in 2..h.saturating_sub(2) {
@@ -1186,7 +1186,7 @@ mod tests {
     }
 
     /// A photosite alone in the dark is mended; a star, which lights those beside
-    /// it, a lamp, and noise are not.
+    /// it, and noise are not.
     #[test]
     fn a_hot_photosite_is_mended_and_a_star_is_not() {
         let cfa = CFA::new("RGGB");

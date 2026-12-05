@@ -4,6 +4,7 @@ use crate::analyze;
 use crate::curve;
 use crate::geometry::{in_frame, stats_view_img, stats_view_plane, Framing, Rect};
 use kit::{Image, Lab, Range, Plane, Report, round_to, with};
+use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -549,14 +550,14 @@ pub fn adapt(img: &mut Image, gains: [f32; 3]) {
     }
     let white = [1.0 / gains[0].max(1e-6), 1.0 / gains[1].max(1e-6), 1.0 / gains[2].max(1e-6)];
     let m = kit::bradford_adaptation(white);
-    for px in img.d.chunks_exact_mut(3) {
+    img.px_mut().par_iter_mut().for_each(|px| {
         let blown = kit::smoothstep(0.95, 0.99, px[0].min(px[1]).min(px[2]));
-        let out = m.apply([px[0], px[1], px[2]]);
+        let out = m.apply(*px);
         let y = kit::luminance_px(&out);
         for c in 0..3 {
             px[c] = out[c] + (y - out[c]) * blown;
         }
-    }
+    });
 }
 
 pub fn apply_exposure(img: &mut Image, thumb: &Image, s: &Settings, p: &Preset,
@@ -649,9 +650,7 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
 
     let y = kit::luminance(img);
     let mut log_y = Plane::new(y.w, y.h);
-    for i in 0..y.d.len() {
-        log_y.d[i] = kit::fast_log2(y.d[i].max(1e-5));
-    }
+    log_y.d.par_iter_mut().zip(&y.d).for_each(|(l, y)| *l = kit::fast_log2(y.max(1e-5)));
     let radius = ((long_edge as f32 / 45.0).round() as usize).max(8);
     let base = kit::guided_filter(&log_y, &log_y, radius, 0.15, 4);
 
@@ -731,7 +730,7 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
     // has room for it, so a bracket's highlights get back what its middle does.
     let give_all = range == Range::Hdr && p.keep_highlights;
 
-    for (i, px) in img.px_mut().iter_mut().enumerate() {
+    img.px_mut().par_iter_mut().enumerate().for_each(|(i, px)| {
         let detail = log_y.d[i] - base.d[i];
         let given_here = if give_all {
             given
@@ -756,7 +755,7 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
         for v in px.iter_mut() {
             *v *= scale;
         }
-    }
+    });
     factor
 }
 
@@ -1225,9 +1224,7 @@ pub fn filmic(img: &mut Image) {
 
 /// `filmic`, with its colours inside what `range` can show.
 fn filmic_in(img: &mut Image, range: Range) {
-    for px in img.px_mut() {
-        *px = filmic_px(*px, range, curve);
-    }
+    img.px_mut().par_iter_mut().for_each(|px| *px = filmic_px(*px, range, curve));
 }
 
 /// `filmic`, for an HDR screen. `clip` is how little each pixel's colour is to
@@ -1235,18 +1232,18 @@ fn filmic_in(img: &mut Image, range: Range) {
 /// highlight on its way to white, so one is given no more colour here than
 /// that leaves it.
 pub fn filmic_hdr(img: &mut Image, clip: Option<&[u8]>) {
-    for (i, px) in img.px_mut().iter_mut().enumerate() {
+    img.px_mut().par_iter_mut().enumerate().for_each(|(i, px)| {
         let out = filmic_px(*px, Range::Hdr, curve_hdr);
         let doubt = clip.map_or(0.0, |c| c[i] as f32 / 255.0);
         // Below where the ordinary curve starts to bleach, the two are one.
         if doubt <= 0.0 && px[0].max(px[1]).max(px[2]) < BLEACHES_FROM {
             *px = out;
-            continue;
+            return;
         }
         let ordinary = filmic_px(*px, Range::Sdr, curve);
         let out = if doubt > 0.0 { bleached(out, ordinary, doubt) } else { out };
         *px = no_dimmer(out, ordinary);
-    }
+    });
 }
 
 /// Average what the sensor clipped with what it clipped around it, over five
@@ -1456,43 +1453,43 @@ fn defringe(lightness: &Plane, a: &mut Plane, b: &mut Plane, long_edge: usize) -
     // Less than this is no fringe.
     const LEAST: f32 = 0.02;
     let mut purple = Plane::new(a.w, a.h);
-    let mut any = false;
-    for ((p, a), b) in purple.d.iter_mut().zip(&a.d).zip(&b.d) {
+    let any = purple.d.par_iter_mut().zip(&a.d).zip(&b.d).map(|((p, a), b)| {
         let near = a * PURPLE_HUE.0 + b * PURPLE_HUE.1;
         if near > LEAST {
             let chroma = a.hypot(*b);
             *p = chroma * kit::smoothstep(PURPLE_REACH.0, PURPLE_REACH.1, near / chroma);
-            any |= *p > LEAST;
         }
-    }
+        *p > LEAST
+    }).reduce(|| false, |x, y| x | y);
     if !any {
         return 0.0;
     }
     let radius = (long_edge / FRINGE_ACROSS).max(2);
     // How much of its colour each pixel has over what is around it.
     let mut over = kit::box_blur(&purple, radius);
-    any = false;
-    for (o, p) in over.d.iter_mut().zip(&purple.d) {
+    let any = over.d.par_iter_mut().zip(&purple.d).map(|(o, p)| {
         // At the edge of a purple thing half of what is around is it.
         let excess = p - 2.0 * *o;
         let is = excess > LEAST;
-        any |= is;
         *o = if is { (excess / p).min(1.0) } else { 0.0 };
-    }
+        is
+    }).reduce(|| false, |x, y| x | y);
     // Before the next one: a full-size frame has room for few planes.
     drop(purple);
     if !any {
         return 0.0;
     }
     let light = kit::box_blur(lightness, radius);
-    let mut taken = 0usize;
-    for (i, over) in over.d.iter().enumerate().filter(|(_, o)| **o > 0.0) {
-        let edge = kit::smoothstep(FRINGE_EDGE.0, FRINGE_EDGE.1, light.d[i] - lightness.d[i]);
-        let keep = 1.0 - edge * over;
-        taken += usize::from(keep < 0.7);
-        a.d[i] *= keep;
-        b.d[i] *= keep;
-    }
+    let taken: usize = a.d.par_iter_mut().zip(&mut b.d).enumerate()
+        .filter(|(i, _)| over.d[*i] > 0.0)
+        .map(|(i, (a, b))| {
+            let edge = kit::smoothstep(FRINGE_EDGE.0, FRINGE_EDGE.1, light.d[i] - lightness.d[i]);
+            let keep = 1.0 - edge * over.d[i];
+            *a *= keep;
+            *b *= keep;
+            usize::from(keep < 0.7)
+        })
+        .sum();
     taken as f32 / over.d.len().max(1) as f32
 }
 
@@ -1531,7 +1528,6 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
                         long_edge: usize, d: &mut Decisions, frozen: bool,
                         report: &mut Report, stats_rect: Option<Rect>, range: Range) -> Image {
     let top_lightness = range.top_lightness();
-    let n = img.w * img.h;
     let Lab { l: mut lightness, mut a, mut b } = Lab::from_rgb(img);
     let blue = s.on("blue");
     if blue {
@@ -1539,18 +1535,16 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
     } else {
         report.skipped("blues", "switched_off", json!({}));
     }
-    for i in 0..n {
+    lightness.d.par_iter_mut().zip(&mut a.d).zip(&mut b.d).for_each(|((l, a), b)| {
         // A colour far enough outside sRGB can have positive luminance and
         // still land below zero lightness here.
-        if !(lightness.d[i] > 0.0) {
-            lightness.d[i] = 0.0;
-            a.d[i] = 0.0;
-            b.d[i] = 0.0;
+        if !(*l > 0.0) {
+            (*l, *a, *b) = (0.0, 0.0, 0.0);
         }
         if blue {
-            (a.d[i], b.d[i]) = truer_blue(lightness.d[i], a.d[i], b.d[i]);
+            (*a, *b) = truer_blue(*l, *a, *b);
         }
-    }
+    });
 
     if s.on("defringe") {
         let share = defringe(&lightness, &mut a, &mut b, long_edge);
@@ -1564,9 +1558,8 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
         d.levels
     } else {
         let mut peak = Plane::new(img.w, img.h);
-        for (v, px) in peak.d.iter_mut().zip(img.px()) {
-            *v = px[0].max(px[1]).max(px[2]).max(0.0).cbrt();
-        }
+        peak.d.par_iter_mut().zip(img.px())
+            .for_each(|(v, px)| *v = px[0].max(px[1]).max(px[2]).max(0.0).cbrt());
         let (black, mut white, mut info) =
             analyze::auto_levels(&measured(&lightness, stats_rect),
                                  &measured(&peak, stats_rect), p.levels_strength, 0.15);
@@ -1591,9 +1584,8 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
     d.levels = levels;
     let mut light_new = Plane::new(img.w, img.h);
     if let Some((black, white)) = levels {
-        for i in 0..n {
-            light_new.d[i] = analyze::levels(lightness.d[i], black, white, top_lightness);
-        }
+        light_new.d.par_iter_mut().zip(&lightness.d)
+            .for_each(|(v, l)| *v = analyze::levels(*l, black, white, top_lightness));
     } else {
         light_new.d.copy_from_slice(&lightness.d);
     }
@@ -1617,10 +1609,10 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
         let table: Vec<f32> = (0..=CURVE_STEPS + 1)
             .map(|i| s_curve((i as f32 / CURVE_STEPS as f32).min(1.0), amount, pivot))
             .collect();
-        for (v, px) in light_new.d.iter_mut().zip(img.px()) {
+        light_new.d.par_iter_mut().zip(img.px()).for_each(|(v, px)| {
             // The bend is gone by white, and there is none past it.
             if *v > 1.0 {
-                continue;
+                return;
             }
             let f = v.clamp(0.0, 1.0) * CURVE_STEPS as f32;
             let j = f as usize;
@@ -1631,17 +1623,16 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
             // steps. The lift fades out there; darkening is always kept.
             let room = 1.0 - kit::smoothstep(0.85, 1.0, px[0].max(px[1]).max(px[2]) / range.peak());
             *v = if curved > *v { *v + (curved - *v) * room } else { curved };
-        }
+        });
     }
 
     // Tone zones.
     // The user's own shadows/midtones/highlights, on top of whatever the
     // automatic curve decided.
     if s.shadows != 0.0 || s.midtones != 0.0 || s.highlights != 0.0 {
-        for i in 0..n {
-            light_new.d[i] = apply_zones_to(light_new.d[i], s.shadows, s.midtones, s.highlights,
-                                            top_lightness);
-        }
+        light_new.d.par_iter_mut().for_each(|l| {
+            *l = apply_zones_to(*l, s.shadows, s.midtones, s.highlights, top_lightness);
+        });
         report.add("tone zones", json!({"applied": true,
             "shadows": round_to(s.shadows, 3), "midtones": round_to(s.midtones, 3),
             "highlights": round_to(s.highlights, 3),
@@ -1654,13 +1645,14 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
     // on the way up, so a lift does not oversaturate; fully on the way down,
     // or a darkened region keeps its chroma and reads more saturated (and any
     // tint in it stronger) than before.
-    for i in 0..n {
-        let ratio = (light_new.d[i].max(0.0) + 1e-3) / (lightness.d[i].max(0.0) + 1e-3);
-        let exponent = if ratio < 1.0 { 1.0 } else { 0.35 };
-        let comp = kit::fast_exp2(exponent * kit::fast_log2(ratio)).clamp(0.25, 1.8);
-        a.d[i] *= comp;
-        b.d[i] *= comp;
-    }
+    a.d.par_iter_mut().zip(&mut b.d).zip(&light_new.d).zip(&lightness.d)
+        .for_each(|(((a, b), new), old)| {
+            let ratio = (new.max(0.0) + 1e-3) / (old.max(0.0) + 1e-3);
+            let exponent = if ratio < 1.0 { 1.0 } else { 0.35 };
+            let comp = kit::fast_exp2(exponent * kit::fast_log2(ratio)).clamp(0.25, 1.8);
+            *a *= comp;
+            *b *= comp;
+        });
     drop(lightness);
 
     // Colour noise. The slider moves the measured amount rather than
@@ -1674,15 +1666,15 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
         let radius = ((long_edge as f32 / 350.0).round() as usize).max(3);
         let [fa, fb] = kit::guided_filter_each(&light_new, [&a, &b], radius, 4e-4, 2);
         let (dark, light) = OPENED_BELOW;
-        for i in 0..n {
+        a.d.par_iter_mut().zip(&mut b.d).enumerate().for_each(|(i, (a, b))| {
             let blend = if more > 0.0 {
                 chroma_blend + more * (1.0 - kit::smoothstep(dark, light, light_new.d[i]))
             } else {
                 chroma_blend
             };
-            a.d[i] = a.d[i] * (1.0 - blend) + fa.d[i] * blend;
-            b.d[i] = b.d[i] * (1.0 - blend) + fb.d[i] * blend;
-        }
+            *a = *a * (1.0 - blend) + fa.d[i] * blend;
+            *b = *b * (1.0 - blend) + fb.d[i] * blend;
+        });
         report.add("colour noise",
             json!({"applied": true, "radius": radius, "blend": round_to(chroma_blend, 3),
                    "opened": round_to(more, 3), "measured": round_to(auto_chroma, 3), "user": round_to(s.denoise, 2)}));
@@ -1699,9 +1691,7 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
         let radius = ((long_edge as f32 / 900.0).round() as usize).max(2);
         let blend = luma_blend;
         let fl = kit::guided_filter(&light_new, &light_new, radius, 2.5e-4, 2);
-        for i in 0..n {
-            light_new.d[i] = light_new.d[i] * (1.0 - blend) + fl.d[i] * blend;
-        }
+        light_new.d.par_iter_mut().zip(&fl.d).for_each(|(l, f)| *l = *l * (1.0 - blend) + f * blend);
         report.add("luminance noise",
             json!({"applied": true, "radius": radius, "blend": round_to(blend, 3),
                    "measured": round_to(auto_luma, 3), "user": round_to(s.denoise, 2)}));
@@ -1712,9 +1702,7 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
 
     // Vibrance.
     let mut chroma = Plane::new(img.w, img.h);
-    for i in 0..n {
-        chroma.d[i] = a.d[i].hypot(b.d[i]);
-    }
+    chroma.d.par_iter_mut().zip(&a.d).zip(&b.d).for_each(|((c, a), b)| *c = a.hypot(*b));
     let boost = if frozen { d.vibrance } else {
     let (mut boost, info) = analyze::auto_vibrance(
         &measured(&chroma, stats_rect),
@@ -1741,9 +1729,9 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
     // The look's own saturation, on every colour; switched off with vibrance.
     let saturation = if s.on("vibrance") { p.saturation } else { 1.0 };
     {
-        for i in 0..n {
+        a.d.par_iter_mut().zip(&mut b.d).enumerate().for_each(|(i, (a, b))| {
             let c = chroma.d[i];
-            let hue = kit::fast_atan2(b.d[i], a.d[i]);
+            let hue = kit::fast_atan2(*b, *a);
             // Vibrance lifts what is muted and leaves what is already vivid.
             let muted = 1.0 - kit::smoothstep(0.10, 0.30, c);
             // Neither touches what is meant to be neutral (its colour is a
@@ -1764,7 +1752,7 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
             if gain > 1.0 {
                 let l = light_new.d[i];
                 let fits = |g: f32| {
-                    let (r, gg, bl) = kit::oklab_to_rgb_px(l, a.d[i] * g, b.d[i] * g);
+                    let (r, gg, bl) = kit::oklab_to_rgb_px(l, *a * g, *b * g);
                     let [r, gg, bl] = range.primaries([r, gg, bl]);
                     r.min(gg).min(bl) >= 0.0 && r.max(gg).max(bl) <= BOOST_HEADROOM * range.peak()
                 };
@@ -1780,9 +1768,9 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
                     gain = lo;
                 }
             }
-            a.d[i] *= gain;
-            b.d[i] *= gain;
-        }
+            *a *= gain;
+            *b *= gain;
+        });
     }
     drop(chroma);
 
@@ -1805,12 +1793,11 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
     if s.on("sharpen") && amount > 0.02 {
         let blurred = kit::gaussian_blur(&light_new, sharpen_sigma);
         let floor = 0.004 + 0.02 * noise;
-        for i in 0..n {
-            let mut detail = light_new.d[i] - blurred.d[i];
+        light_new.d.par_iter_mut().zip(&blurred.d).for_each(|(l, blurred)| {
+            let mut detail = *l - blurred;
             detail *= kit::smoothstep(floor, floor * 3.0, detail.abs());
-            light_new.d[i] = (light_new.d[i] + (detail * amount).clamp(-0.07, 0.07))
-                .clamp(0.0, top_lightness);
-        }
+            *l = (*l + (detail * amount).clamp(-0.07, 0.07)).clamp(0.0, top_lightness);
+        });
         report.add("sharpening", json!({"applied": true, "amount": round_to(amount, 3),
             "radius_px": round_to(sharpen_sigma, 2), "noise_floor": round_to(floor, 4)}));
     } else {
@@ -1853,14 +1840,14 @@ pub fn recover_focus(l: &mut Plane, sigma: f32, amount: f32, noise: f32, top: f3
     let original = l.clone();
     for _ in 0..rounds {
         let blurred = kit::gaussian_blur(l, sigma);
-        for i in 0..l.d.len() {
-            let residual = original.d[i] - blurred.d[i];
+        l.d.par_iter_mut().zip(&original.d).zip(&blurred.d).for_each(|((l, original), blurred)| {
+            let residual = original - blurred;
             // Where the frame disagrees with its own blur by less than its
             // noise, the disagreement is the noise. Leave it alone.
             let live = residual * kit::smoothstep(guard, guard * 3.0, residual.abs());
-            let moved = (l.d[i] + step * live - original.d[i]).clamp(-ceiling, ceiling);
-            l.d[i] = (original.d[i] + moved).clamp(0.0, top);
-        }
+            let moved = (*l + step * live - original).clamp(-ceiling, ceiling);
+            *l = (original + moved).clamp(0.0, top);
+        });
     }
     rounds
 }

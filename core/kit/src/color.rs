@@ -190,7 +190,7 @@ pub const SRGB_TO_BT2020: Mat3 = crate::matrix::Matrix3([
     [0.016_391, 0.088_013, 0.895_595],
 ]);
 
-/// What a picture is developed for. Either way it is display-linear in sRGB's
+/// What a picture is developed for. Any way it is display-linear in sRGB's
 /// primaries with 1 the white of an ordinary screen; an HDR picture goes past
 /// it, and a colour outside sRGB has a channel below zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -198,6 +198,8 @@ pub enum Range {
     /// An ordinary screen: 0 to 1, in sRGB.
     #[default]
     Sdr,
+    /// An ordinary screen of more colours: 0 to 1, in Display P3.
+    Wide,
     /// An HDR screen: 0 to `HDR_PEAK`, in Display P3.
     Hdr,
 }
@@ -211,7 +213,7 @@ impl Range {
     /// The brightest a channel may be.
     pub fn peak(self) -> f32 {
         match self {
-            Range::Sdr => 1.0,
+            Range::Sdr | Range::Wide => 1.0,
             Range::Hdr => HDR_PEAK,
         }
     }
@@ -219,7 +221,7 @@ impl Range {
     /// The Oklab lightness of that.
     pub fn top_lightness(self) -> f32 {
         match self {
-            Range::Sdr => 1.0,
+            Range::Sdr | Range::Wide => 1.0,
             Range::Hdr => HDR_PEAK.cbrt(),
         }
     }
@@ -229,7 +231,7 @@ impl Range {
     pub fn primaries(self, px: [f32; 3]) -> [f32; 3] {
         match self {
             Range::Sdr => px,
-            Range::Hdr => SRGB_TO_P3.apply(px),
+            Range::Wide | Range::Hdr => SRGB_TO_P3.apply(px),
         }
     }
 
@@ -238,7 +240,7 @@ impl Range {
     pub fn to_srgb(self, px: [f32; 3]) -> [f32; 3] {
         match self {
             Range::Sdr => px,
-            Range::Hdr => P3_TO_SRGB.apply(px),
+            Range::Wide | Range::Hdr => P3_TO_SRGB.apply(px),
         }
     }
 
@@ -320,7 +322,7 @@ pub fn to_gamut(lightness: &Plane, a: &Plane, b: &Plane) -> Image {
 pub fn to_gamut_in(range: Range, lightness: &Plane, a: &Plane, b: &Plane) -> Image {
     match range {
         Range::Sdr => map_gamut(range, lightness, a, b, oklab_to_rgb_px, |px| px),
-        Range::Hdr => map_gamut(range, lightness, a, b, |l, a, b| {
+        Range::Wide | Range::Hdr => map_gamut(range, lightness, a, b, |l, a, b| {
             let (r, g, bl) = oklab_to_rgb_px(l, a, b);
             let [r, g, bl] = range.primaries([r, g, bl]);
             (r, g, bl)

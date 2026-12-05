@@ -18,7 +18,8 @@ export const blankWheels = () => ({ shadows: wheel(), midtones: wheel(), highlig
                                     global: wheel(), balance: 0, blending: 0.5 });
 
 export const defaultSettings = () => ({
-  framing: { angle: 0, perspective_v: 0, perspective_h: 0, crop: null, auto_fit: true },
+  framing: { angle: 0, perspective_v: 0, perspective_h: 0, crop: null, auto_fit: true,
+             within: null },   // the part of a merge every frame covers
   exposure_rect: null,
   exposure_bias: 0,
   shadows: 0,
@@ -141,7 +142,7 @@ export const app = $state({
   output: { key: null, image: '' },     // download step, fully graded
   // The piece of the picture the 100 % view is showing, at full resolution,
   // while that view is open.
-  full: { key: null, bitmap: null, x: 0, y: 0, width: 0, height: 0, fullWidth: 0, fullHeight: 0 },
+  full: noPiece(),
 
   // Every raw dropped together, for the filmstrip.
   roll: [],
@@ -210,10 +211,11 @@ export const setSpace = (space) => { app.colour[spaceFor] = space; };
 const space = $derived.by(() => {
   const chosen = app.colour[spaceFor];
   if (cmykOk && chosen === 'cmyk') return `cmyk:${app.colour.intent}`;
-  return chosen === 'hdr' ? 'hdr' : 'srgb';
+  return ['hdr', 'p3'].includes(chosen) ? chosen : 'srgb';
 });
 export const exportSpace = () => space;
 export const exportsHdr = () => space === 'hdr';
+export const exportsP3 = () => space === 'p3';
 export const exportsCmyk = () => space.startsWith('cmyk');
 // What will be written in HDR is previewed in HDR, but for a proof: print has no
 // HDR. The steps that show it key their pictures on it; framing does not.
@@ -255,7 +257,17 @@ export function resetForNewPhoto() {
   app.wipe = { key: null, before: '', after: '' };
   app.ungraded = { key: null, image: '' };
   app.output = { key: null, image: '' };
+  dropPiece();
+}
+
+/** Let go of the piece the 100 % view shows. */
+export function dropPiece() {
   app.full.bitmap?.close();
-  app.full = { key: null, bitmap: null, x: 0, y: 0, width: 0, height: 0,
-               fullWidth: 0, fullHeight: 0 };
+  if (app.full.image) URL.revokeObjectURL(app.full.image);
+  app.full = noPiece();
+}
+
+function noPiece() {
+  return { key: null, bitmap: null, image: '', x: 0, y: 0, width: 0, height: 0,
+           fullWidth: 0, fullHeight: 0 };
 }

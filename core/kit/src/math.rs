@@ -127,6 +127,14 @@ pub fn std_dev(values: &[f32]) -> f32 {
     var.sqrt() as f32
 }
 
+/// A place past either end of `n` of them, mirrored back inside.
+pub fn reflect(i: isize, n: usize) -> usize {
+    let n = n as isize;
+    let i = i.abs();
+    let i = if i >= n { 2 * (n - 1) - i } else { i };
+    i.clamp(0, n - 1) as usize
+}
+
 pub fn median(values: &[f32]) -> f32 {
     percentile(values, 50.0)
 }

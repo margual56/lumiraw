@@ -114,6 +114,8 @@ export function toggleSummary(detail) {
                { stops: n(p.stops, 1) });
     case 'blue':
       return t('sum.blue');
+    case 'defringe':
+      return t(p.share > 0.0001 ? 'sum.defringe' : 'sum.defringe.none');
     case 'levels': {
       const wider = Math.round((1 / Math.max(p.white - p.black, 1e-3) - 1) * 100);
       return wider < 2 ? t('sum.levels.full') : t('sum.levels.stretched', { pct: wider });

@@ -172,13 +172,6 @@ pub fn denoise(cfa: &mut Plane, pattern: &CFA, area: (usize, usize, usize, usize
 
     let (tile, _, _) = net.input_size();
     let step = tile - 2 * MARGIN;
-    let reflect = |i: isize, n: usize| -> usize {
-        let n = n as isize;
-        let mut i = i;
-        if i < 0 { i = -i; }
-        if i >= n { i = 2 * (n - 1) - i; }
-        i.clamp(0, n - 1) as usize
-    };
     let tiles_x = pw.div_ceil(step);
     let tiles_y = ph.div_ceil(step);
     let source = packed.clone();
@@ -187,9 +180,9 @@ pub fn denoise(cfa: &mut Plane, pattern: &CFA, area: (usize, usize, usize, usize
         for tx in 0..tiles_x {
             let (ox, oy) = ((tx * step) as isize - MARGIN as isize, (ty * step) as isize - MARGIN as isize);
             for y in 0..tile {
-                let syy = reflect(oy + y as isize, ph);
+                let syy = kit::reflect(oy + y as isize, ph);
                 for x in 0..tile {
-                    let px = source[syy * pw + reflect(ox + x as isize, pw)];
+                    let px = source[syy * pw + kit::reflect(ox + x as isize, pw)];
                     let at = (y * tile + x) * 4;
                     for c in 0..4 {
                         input[at + c] = to_net(px[c]);

@@ -1,5 +1,8 @@
 //! The one place the raw decoder is spoken to.
 
+use crate::opcode::GainMap;
+use rawler::formats::tiff::{reader::TiffReader, GenericTiffReader, Value};
+use rawler::tags::DngTag;
 use rawler::decoders::{Orientation, RawDecodeParams};
 use rawler::imgop::xyz::Illuminant;
 use rawler::rawimage::{RawImageData, RawPhotometricInterpretation};
@@ -73,6 +76,10 @@ pub struct Raw {
     pub orientation: Orientation,
     black: BlackPattern,
     white: Vec<f32>,
+    /// What a DNG evens its lens's shading out with, over its active area: x, y,
+    /// width and height.
+    gains: Vec<GainMap>,
+    active: (usize, usize, usize, usize),
 }
 
 /// Black level, repeating over the frame in a small tile.
@@ -97,6 +104,8 @@ impl Raw {
             orientation: Orientation::Normal,
             black: BlackPattern { levels: vec![black], w: 1, h: 1, cpp: 1 },
             white: vec![white],
+            gains: Vec::new(),
+            active: (0, 0, width, height),
         }
     }
 
@@ -126,6 +135,39 @@ impl Raw {
         let black = self.black_at(x, y, c);
         let v = self.data[(y * self.width + x) * self.cpp + c];
         (v - black) / (self.white_for(colour) - black).max(1.0)
+    }
+
+    /// What the file asks a photosite's value to be multiplied by, if anything.
+    pub fn gain_at(&self, x: usize, y: usize, c: usize) -> f32 {
+        let (x0, y0, w, h) = self.active;
+        let (Some(x), Some(y)) = (x.checked_sub(x0), y.checked_sub(y0)) else { return 1.0 };
+        self.gains.iter().filter_map(|m| m.at(x, y, c, w, h)).product()
+    }
+
+    /// Whether the file's gain maps differ enough over the frame to be its lens's.
+    pub fn evens_shading(&self) -> bool {
+        self.gains.iter().any(GainMap::varies)
+    }
+
+    /// `gain_at` for every photosite of a mosaic. Where a column is on each map's
+    /// grid is worked out once.
+    pub fn even_out(&self, mosaic: &mut Plane) {
+        if self.gains.is_empty() {
+            return;
+        }
+        let (x0, y0, w, h) = self.active;
+        let columns: Vec<Vec<_>> = self.gains.iter()
+            .map(|m| (0..mosaic.w - x0).map(|x| m.place(x, w, 1)).collect()).collect();
+        let mut gains = vec![1f32; mosaic.w - x0];
+        for (y, row) in mosaic.d.chunks_exact_mut(mosaic.w).skip(y0).enumerate() {
+            gains.fill(1.0);
+            for (map, columns) in self.gains.iter().zip(&columns) {
+                map.row(y, h, columns, &mut gains);
+            }
+            for (v, g) in row[x0..].iter_mut().zip(&gains) {
+                *v *= g;
+            }
+        }
     }
 
     /// `normalised` for every photosite of a mosaic. The levels repeat over a
@@ -204,15 +246,24 @@ fn kelvin(i: &Illuminant) -> Option<f32> {
     })
 }
 
+/// The gain maps a DNG asks for.
+fn gain_maps(tiff: &GenericTiffReader) -> Vec<GainMap> {
+    match value(tiff, DngTag::OpcodeList2) {
+        Some(Value::Undefined(list) | Value::Byte(list)) => crate::opcode::gain_maps(list),
+        _ => Vec::new(),
+    }
+}
+
+fn value(tiff: &GenericTiffReader, tag: DngTag) -> Option<&Value> {
+    Some(&tiff.find_first_ifd_with_tag(tag)?.get_entry(tag)?.value)
+}
+
 /// What a DNG adds to the black level of every column and of every row of its
 /// active area, or nothing.
-fn black_deltas(bytes: &[u8]) -> [Vec<f32>; 2] {
-    use rawler::formats::tiff::{reader::TiffReader, GenericTiffReader};
-    use rawler::tags::DngTag;
-    let tiff = GenericTiffReader::new_with_buffer(bytes, 0, 0, None).ok();
+fn black_deltas(tiff: &GenericTiffReader) -> [Vec<f32>; 2] {
     [DngTag::BlackLevelDeltaH, DngTag::BlackLevelDeltaV].map(|tag| {
         let read = || {
-            let value = &tiff.as_ref()?.find_first_ifd_with_tag(tag)?.get_entry(tag)?.value;
+            let value = value(tiff, tag)?;
             (0..value.count()).map(|i| value.get_f32(i).ok().flatten()).collect::<Option<Vec<f32>>>()
         };
         read().unwrap_or_default()
@@ -287,9 +338,14 @@ pub fn load(bytes: &[u8]) -> Result<Raw, DecodeError> {
         RawImageData::Integer(v) => v.iter().map(|x| *x as f32).collect(),
         RawImageData::Float(v) => v.clone(),
     };
-    let origin = raw.active_area.map_or((0, 0), |r| (r.p.x, r.p.y));
+    let active = raw.active_area.map_or((0, 0, raw.width, raw.height),
+                                        |r| (r.p.x, r.p.y, r.d.w, r.d.h));
+    let origin = (active.0, active.1);
+    let tiff = GenericTiffReader::new_with_buffer(bytes, 0, 0, None).ok();
+    let gains = tiff.as_ref().map(gain_maps).unwrap_or_default();
+    let deltas = tiff.as_ref().map(black_deltas).unwrap_or_default();
     let lifted = take_black_deltas(&mut data, raw.width * raw.cpp, raw.cpp, origin,
-                                   &black_deltas(bytes));
+                                   &deltas);
 
     let mut matrices = Vec::new();
     for (illuminant, flat) in raw.color_matrix.iter() {
@@ -361,6 +417,8 @@ pub fn load(bytes: &[u8]) -> Result<Raw, DecodeError> {
         orientation: raw.orientation,
         black,
         white,
+        gains,
+        active,
     })
 }
 

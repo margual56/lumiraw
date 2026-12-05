@@ -4,7 +4,7 @@
    * CMYK goes through, and a proof of the picture through that profile.
    * The profile, like a .cube, is read in this tab and goes nowhere else.
    */
-  import { app, canCmyk, exportsCmyk, exportsHdr, setSpace } from '$lib/state.svelte.js';
+  import { app, canCmyk, exportsCmyk, exportSpace, setSpace } from '$lib/state.svelte.js';
   import { t, n } from '$lib/i18n.svelte.js';
   import { errorText } from '$lib/format.js';
   import { profileLoad, profileClear } from '$lib/api.js';
@@ -41,9 +41,10 @@
 
 <div class="field">
   <label for="space">{t('colour.space')}</label>
-  <select id="space" value={cmyk ? 'cmyk' : exportsHdr() ? 'hdr' : 'srgb'}
+  <select id="space" value={exportSpace().split(':')[0]}
           onchange={(e) => setSpace(e.currentTarget.value)}>
     <option value="srgb">{t('colour.srgb')}</option>
+    <option value="p3">{t('colour.p3')}</option>
     <option value="hdr">{t('colour.hdr')}</option>
     <option value="cmyk" disabled={!canCmyk()}>{t('colour.cmyk')}</option>
   </select>

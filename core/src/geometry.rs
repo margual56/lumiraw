@@ -14,11 +14,14 @@ pub struct Framing {
     pub perspective_h: f64,
     pub crop: Option<Rect>,
     pub auto_fit: bool,
+    /// The part of the source frame there is a picture in, which auto-fit stays
+    /// in; all of it when none is given. See `merge::Notes::covered`.
+    pub within: Option<Rect>,
 }
 
 impl Default for Framing {
     fn default() -> Self {
-        Framing { angle: 0.0, perspective_v: 0.0, perspective_h: 0.0, crop: None, auto_fit: true }
+        Framing { angle: 0.0, perspective_v: 0.0, perspective_h: 0.0, crop: None, auto_fit: true, within: None }
     }
 }
 
@@ -28,20 +31,26 @@ impl Framing {
             || self.perspective_v.abs() >= 1e-4
             || self.perspective_h.abs() >= 1e-4
     }
+    /// Whether auto-fit has something to leave out.
+    fn fits(&self) -> bool {
+        self.auto_fit && (self.transforms() || self.within.is_some())
+    }
     pub fn is_identity(&self) -> bool {
-        !self.transforms() && self.crop.is_none()
+        !self.transforms() && self.crop.is_none() && !self.fits()
     }
     pub fn key(&self) -> String {
+        let rect = |r: Option<Rect>| match r {
+            None => "none".to_string(),
+            Some(c) => format!("{:.5},{:.5},{:.5},{:.5}", c.0, c.1, c.2, c.3),
+        };
         format!(
-            "{:.3}|{:.4}|{:.4}|{}|{}",
+            "{:.3}|{:.4}|{:.4}|{}|{}|{}",
             self.angle,
             self.perspective_v,
             self.perspective_h,
             self.auto_fit,
-            match self.crop {
-                None => "none".to_string(),
-                Some(c) => format!("{:.5},{:.5},{:.5},{:.5}", c.0, c.1, c.2, c.3),
-            }
+            rect(self.crop),
+            rect(self.within),
         )
     }
 }
@@ -101,7 +110,7 @@ pub fn effective_crop(w: usize, h: usize, f: &Framing) -> Option<Rect> {
     if f.crop.is_some() {
         return f.crop;
     }
-    if f.auto_fit && f.transforms() {
+    if f.fits() {
         return Some(cover_crop(w, h, f));
     }
     None
@@ -164,15 +173,19 @@ fn inside(sx: f64, sy: f64, w: usize, h: usize) -> bool {
     sx >= 0.0 && sx <= w as f64 - 1.0 && sy >= 0.0 && sy <= h as f64 - 1.0
 }
 
-/// The largest centred crop with no empty corners.  Closed form for the
-/// rotation, then bisection-free shrinking for the perspective.
+/// The largest crop with no empty corners, centred on what it may keep (`within`).
+/// Closed form for the rotation, then bisection-free shrinking for the perspective.
 pub fn cover_crop(w: usize, h: usize, f: &Framing) -> Rect {
+    let keep = f.within.unwrap_or((0.0, 0.0, 1.0, 1.0));
+    if !f.transforms() {
+        return keep;
+    }
     let (ch, cw) = canvas_size(w, h, f);
     let mut theta = f.angle.to_radians().abs() % std::f64::consts::PI;
     if theta > std::f64::consts::FRAC_PI_2 {
         theta = std::f64::consts::PI - theta;
     }
-    let (wf, hf) = (w as f64, h as f64);
+    let (wf, hf) = (w as f64 * keep.2 as f64, h as f64 * keep.3 as f64);
     let (rect_w, rect_h);
     if theta < 1e-4 {
         rect_w = wf;
@@ -201,29 +214,38 @@ pub fn cover_crop(w: usize, h: usize, f: &Framing) -> Rect {
     let mut fw = (((rect_w - 2.0) / cw as f64) as f32).clamp(0.05, 1.0);
     let mut fh = (((rect_h - 2.0) / ch as f64) as f32).clamp(0.05, 1.0);
 
+    // Where the middle of what may be kept goes, from the middle of the canvas.
+    let m = homography(w, h, f);
+    let (sx, sy) = ((keep.0 as f64 + keep.2 as f64 / 2.0 - 0.5) * w as f64,
+                    (keep.1 as f64 + keep.3 as f64 / 2.0 - 0.5) * h as f64);
+    let z = m[2][0] * sx + m[2][1] * sy + m[2][2];
+    let (mx, my) = ((m[0][0] * sx + m[0][1] * sy + m[0][2]) / z / cw as f64,
+                    (m[1][0] * sx + m[1][1] * sy + m[1][2]) / z / ch as f64);
+
     if f.perspective_v.abs() > 1e-4 || f.perspective_h.abs() > 1e-4 {
         let inv = homography(w, h, f).inverse(1e-15).unwrap_or(Mat3d::ZERO);
         for _ in 0..24 {
-            if corners_inside(&inv, w, h, cw, ch, fw, fh) {
+            if corners_inside(&inv, keep, (w, h), (cw, ch), (mx, my), (fw, fh)) {
                 break;
             }
             fw *= 0.96;
             fh *= 0.96;
         }
     }
-    ((1.0 - fw) / 2.0, (1.0 - fh) / 2.0, fw, fh)
+    ((1.0 - fw) / 2.0 + mx as f32, (1.0 - fh) / 2.0 + my as f32, fw, fh)
 }
 
-fn corners_inside(inv: &Mat3d, w: usize, h: usize, cw: usize, ch: usize, fw: f32, fh: f32) -> bool {
-    let xs = [-fw as f64, fw as f64, fw as f64, -fw as f64];
-    let ys = [-fh as f64, -fh as f64, fh as f64, fh as f64];
-    for i in 0..4 {
-        let (sx, sy) = to_source(inv, xs[i] * cw as f64 / 2.0, ys[i] * ch as f64 / 2.0, w, h);
-        if !inside(sx, sy, w, h) {
-            return false;
-        }
-    }
-    true
+/// Whether the corners of a rectangle of the canvas, its middle and its size in
+/// fractions of it, come from the part of the source to keep.
+fn corners_inside(inv: &Mat3d, keep: Rect, (w, h): (usize, usize), (cw, ch): (usize, usize),
+                  (mx, my): (f64, f64), (fw, fh): (f32, f32)) -> bool {
+    let (left, top) = (keep.0 as f64 * w as f64, keep.1 as f64 * h as f64);
+    let (right, bottom) = (left + keep.2 as f64 * w as f64 - 1.0, top + keep.3 as f64 * h as f64 - 1.0);
+    [(-fw, -fh), (fw, -fh), (fw, fh), (-fw, fh)].iter().all(|(x, y)| {
+        let (sx, sy) = to_source(inv, (*x as f64 / 2.0 + mx) * cw as f64,
+                                 (*y as f64 / 2.0 + my) * ch as f64, w, h);
+        sx >= left && sx <= right && sy >= top && sy <= bottom
+    })
 }
 
 /// The sub-rectangle every estimator should measure (see `grade::stats_view`).
@@ -314,6 +336,32 @@ mod tests {
         let f = Framing { angle: 8.0, auto_fit: false, ..Framing::default() };
         let out = apply(&img, &f, true);
         assert!(out.d.iter().any(|v| *v < 0.01));
+    }
+
+    /// With only part of the frame to keep, auto-fit stays inside that part however
+    /// the frame is turned, and the part itself is the crop when it is not.
+    #[test]
+    fn auto_fit_stays_within_what_there_is() {
+        let within = Some((0.04, 0.01, 0.94, 0.94));
+        let still = Framing { within, ..Framing::default() };
+        assert!(!still.is_identity());
+        assert_eq!(effective_crop(300, 200, &still), within);
+        let img = {
+            let mut img = Image::new(300, 200);
+            for (i, px) in img.px_mut().iter_mut().enumerate() {
+                let (x, y) = (i % 300, i / 300);
+                let seen = (12..294).contains(&x) && (2..190).contains(&y);
+                *px = [if seen { 0.5 } else { 0.0 }; 3];
+            }
+            img
+        };
+        for (angle, v, h) in [(0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (-9.0, 0.0, 0.0),
+                              (1.5, 0.1, 0.0), (0.0, -0.2, 0.1), (0.0, 0.0, -0.3)] {
+            let f = Framing { angle, perspective_v: v, perspective_h: h, within, ..Framing::default() };
+            let out = apply(&img, &f, true);
+            assert!(out.d.iter().all(|v| *v > 0.2), "{f:?} kept what there is nothing in");
+            assert!(out.w * out.h > 300 * 200 / 4, "{f:?} kept hardly anything");
+        }
     }
 
     #[test]

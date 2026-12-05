@@ -116,7 +116,7 @@ pub fn preset_by_name(name: &str) -> Preset {
 
 /// Every automatic correction the user is allowed to switch off, in the order
 /// the pipeline applies them.
-pub const TOGGLES: [(&str, &str, &str, &str); 14] = [
+pub const TOGGLES: [(&str, &str, &str, &str); 15] = [
     ("lens_vignetting", "Vignetting", "Lens", "vignetting"),
     ("lens_distortion", "Distortion", "Lens", "distortion"),
     ("lens_tca", "Chromatic aberration", "Lens", "chromatic aberration"),
@@ -127,6 +127,7 @@ pub const TOGGLES: [(&str, &str, &str, &str); 14] = [
     ("levels", "Black & white point", "Tone", "levels"),
     ("contrast", "Contrast", "Tone", "contrast"),
     ("vibrance", "Vibrance", "Colour", "vibrance"),
+    ("defringe", "Purple fringes", "Detail", "fringes"),
     ("denoise_chroma", "Colour noise", "Detail", "colour noise"),
     ("denoise_luma", "Luminance noise", "Detail", "luminance noise"),
     ("refocus", "Focus recovery", "Detail", "focus recovery"),
@@ -344,6 +345,7 @@ impl Settings {
             s.framing.perspective_h = g("perspective_h");
             s.framing.auto_fit = fr.get("auto_fit").and_then(|x| x.as_bool()).unwrap_or(true);
             s.framing.crop = fr.get("crop").and_then(rect_of);
+            s.framing.within = fr.get("within").and_then(rect_of);
         }
         if let Some(en) = obj.get("enabled").and_then(|x| x.as_object()) {
             for (k, v) in en {
@@ -710,7 +712,7 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
                                  "given_back_ev": round_to(given, 2)}));
     let release = d.release;
     let shoulder = d.bright.and_then(|b| match range {
-        Range::Sdr => Shoulder::fitting(b, range),
+        Range::Sdr | Range::Wide => Shoulder::fitting(b, range),
         Range::Hdr => Shoulder::fitting(release.apply(b + given), range),
     });
     let info = match shoulder {
@@ -721,7 +723,7 @@ pub fn apply_local_tone_map(img: &mut Image, thumb: &Image, s: &Settings, p: &Pr
     report.add("tone mapping", info);
     if factor >= 0.995 && (detail_boost - 1.0).abs() < 1e-3 && given <= 0.0
         && shoulder.is_none() && held.is_none() && d.opening.gain <= 0.0
-        && (range == Range::Sdr || release.gain <= 0.0) {
+        && (range != Range::Hdr || release.gain <= 0.0) {
         return factor;
     }
     let ceiling = HeldCeiling::new(range);
@@ -1015,7 +1017,7 @@ impl Shoulder {
     /// is there already.
     fn fitting(bright: f32, range: Range) -> Option<Shoulder> {
         let (knee, top) = match range {
-            Range::Sdr => (SHOULDER_KNEE.log2(), SHOULDER_TOP.log2()),
+            Range::Sdr | Range::Wide => (SHOULDER_KNEE.log2(), SHOULDER_TOP.log2()),
             Range::Hdr => (HDR_KNEE.log2(), HDR_SHOULDER_TOP.log2()),
         };
         let (x, t) = (bright - knee, top - knee);
@@ -1099,8 +1101,10 @@ impl Vouched {
 
     /// The weights of a piece of the frame, as `Image::crop` cuts it.
     pub fn crop(&self, x: usize, y: usize, w: usize, h: usize) -> Vouched {
-        let rows = |v: &[u8]| (y..y + h).flat_map(|r| v[r * self.w + x..][..w].iter().copied())
-            .collect();
+        // A single raw's has only its clipping.
+        let rows = |v: &[u8]| if v.is_empty() { Vec::new() } else {
+            (y..y + h).flat_map(|r| v[r * self.w + x..][..w].iter().copied()).collect()
+        };
         Vouched { w, held: rows(&self.held), seen: rows(&self.seen), clip: rows(&self.clip) }
     }
 
@@ -1191,7 +1195,7 @@ struct HeldCeiling {
 impl HeldCeiling {
     fn new(range: Range) -> HeldCeiling {
         let x = match range {
-            Range::Sdr => {
+            Range::Sdr | Range::Wide => {
                 // The scene level the curve takes to the top: the positive root of
                 // (t C - A) x² + (t D - B) x + t E = 0.
                 let [a, b, c, d, e] = FILMIC;
@@ -1216,8 +1220,13 @@ impl HeldCeiling {
 
 /// Scene-linear -> display-linear with a filmic shoulder.
 pub fn filmic(img: &mut Image) {
+    filmic_in(img, Range::Sdr)
+}
+
+/// `filmic`, with its colours inside what `range` can show.
+fn filmic_in(img: &mut Image, range: Range) {
     for px in img.px_mut() {
-        *px = filmic_px(*px, Range::Sdr, curve);
+        *px = filmic_px(*px, range, curve);
     }
 }
 
@@ -1430,6 +1439,63 @@ fn denoise_skipped(on: bool, measured: f32) -> &'static str {
     if !on { "switched_off" } else if measured > 0.01 { "turned_down" } else { "clean_enough" }
 }
 
+/// The hue of purple fringes, 310° in Oklab, as its cosine and sine, and how near
+/// it a colour is one of them, from 45° to 20°, as cosines.
+const PURPLE_HUE: (f32, f32) = (0.642_788, -0.766_044);
+const PURPLE_REACH: (f32, f32) = (0.707_107, 0.939_693);
+/// How far around a fringe is looked, a pixel for this many across.
+const FRINGE_ACROSS: usize = 350;
+/// How much lighter it is around the dark side of an edge, from where a fringe is
+/// believed and to where it is in full.
+const FRINGE_EDGE: (f32, f32) = (0.03, 0.10);
+
+/// Take the purple out of fringes: thin, on the dark side of a bright edge, and
+/// far more purple than what is around them, which a purple thing is not. How
+/// much of the frame it took it from.
+fn defringe(lightness: &Plane, a: &mut Plane, b: &mut Plane, long_edge: usize) -> f32 {
+    // Less than this is no fringe.
+    const LEAST: f32 = 0.02;
+    let mut purple = Plane::new(a.w, a.h);
+    let mut any = false;
+    for ((p, a), b) in purple.d.iter_mut().zip(&a.d).zip(&b.d) {
+        let near = a * PURPLE_HUE.0 + b * PURPLE_HUE.1;
+        if near > LEAST {
+            let chroma = a.hypot(*b);
+            *p = chroma * kit::smoothstep(PURPLE_REACH.0, PURPLE_REACH.1, near / chroma);
+            any |= *p > LEAST;
+        }
+    }
+    if !any {
+        return 0.0;
+    }
+    let radius = (long_edge / FRINGE_ACROSS).max(2);
+    // How much of its colour each pixel has over what is around it.
+    let mut over = kit::box_blur(&purple, radius);
+    any = false;
+    for (o, p) in over.d.iter_mut().zip(&purple.d) {
+        // At the edge of a purple thing half of what is around is it.
+        let excess = p - 2.0 * *o;
+        let is = excess > LEAST;
+        any |= is;
+        *o = if is { (excess / p).min(1.0) } else { 0.0 };
+    }
+    // Before the next one: a full-size frame has room for few planes.
+    drop(purple);
+    if !any {
+        return 0.0;
+    }
+    let light = kit::box_blur(lightness, radius);
+    let mut taken = 0usize;
+    for (i, over) in over.d.iter().enumerate().filter(|(_, o)| **o > 0.0) {
+        let edge = kit::smoothstep(FRINGE_EDGE.0, FRINGE_EDGE.1, light.d[i] - lightness.d[i]);
+        let keep = 1.0 - edge * over;
+        taken += usize::from(keep < 0.7);
+        a.d[i] *= keep;
+        b.d[i] *= keep;
+    }
+    taken as f32 / over.d.len().max(1) as f32
+}
+
 /// The hue bright blues lean from most, 235° in Oklab, as its cosine and sine.
 const BLUE_HUE: (f32, f32) = (-0.573_576, -0.819_152);
 /// How far from it they still lean, 50°, as a cosine.
@@ -1484,6 +1550,13 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
         if blue {
             (a.d[i], b.d[i]) = truer_blue(lightness.d[i], a.d[i], b.d[i]);
         }
+    }
+
+    if s.on("defringe") {
+        let share = defringe(&lightness, &mut a, &mut b, long_edge);
+        report.add("fringes", json!({"applied": true, "share": round_to(share, 5)}));
+    } else {
+        report.skipped("fringes", "switched_off", json!({}));
     }
 
     // Black/white point.
@@ -1728,7 +1801,7 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
     }
 
     // Sharpening.
-    let amount = p.sharpen * (1.0 - 0.75 * noise) * render_scale.clamp(0.25, 1.0);
+    let amount = p.sharpen * (1.0 - 0.75 * noise) * output_sharpening(render_scale);
     if s.on("sharpen") && amount > 0.02 {
         let blurred = kit::gaussian_blur(&light_new, sharpen_sigma);
         let floor = 0.004 + 0.02 * noise;
@@ -1747,6 +1820,14 @@ pub fn apply_perceptual(img: &Image, s: &Settings, p: &Preset, noise: f32, sharp
 
     kit::to_gamut_in(range, &light_new, &a, &b)
 }
+
+/// How much more a picture is sharpened than the full-size one: reducing it
+/// softens what is left at its finest.
+fn output_sharpening(render_scale: f32) -> f32 {
+    1.0 + (REDUCED_SHARPENING - 1.0) * (1.0 - kit::smoothstep(0.5, 1.0, render_scale))
+}
+
+const REDUCED_SHARPENING: f32 = 1.3;
 
 /// A measured amount, moved by the photographer's -1..1.
 fn with_user(measured: f32, user: f32, ceiling: f32) -> f32 {
@@ -1885,7 +1966,7 @@ pub fn process(mut img: Image, settings: &Settings, args: ProcessArgs, report: &
     report.add("filters", json!({"count": settings.filters.len()}));
     step(&mut progress, &mut mark);
     match range {
-        Range::Sdr => filmic(&mut img),
+        Range::Sdr | Range::Wide => filmic_in(&mut img, range),
         Range::Hdr => {
             let clip = vouched.as_ref().map(|v| v.clip.as_slice());
             // Reduced, the frame has been averaged already.
@@ -1999,6 +2080,46 @@ mod tests {
         assert_eq!(o.apply(-9.0, -11.0), -9.0, "no frame saw it");
         assert_eq!(Opening::fitting(-3.85, -5.96, -11.0, 0.0).apply(-6.0, -6.0), -6.0);
         assert_eq!(Opening::fitting(-3.0, -4.0, -11.0, 1.0).gain, 0.0, "already open");
+    }
+
+    /// A full-size picture gets no extra sharpening, and a smaller one more,
+    /// without a step between sizes.
+    #[test]
+    fn a_reduced_picture_is_sharpened_more() {
+        assert_eq!(output_sharpening(1.0), 1.0);
+        assert_eq!(output_sharpening(0.2), REDUCED_SHARPENING);
+        let mut last = output_sharpening(0.0);
+        for i in 1..=100 {
+            let now = output_sharpening(i as f32 / 100.0);
+            assert!(now <= last && last - now < 0.02, "a step at {i}");
+            last = now;
+        }
+    }
+
+    /// A thin purple fringe on the dark side of a bright edge loses its purple,
+    /// and a purple thing beside the same edge, or a thin one on grey, does not.
+    #[test]
+    fn a_purple_fringe_goes_and_a_purple_thing_stays() {
+        let (w, h) = (600usize, 80usize);
+        let (pa, pb) = (0.15 * PURPLE_HUE.0, 0.15 * PURPLE_HUE.1);
+        // Lightness and purple, by column.
+        let run = |of: &dyn Fn(usize) -> (f32, bool)| {
+            let (mut l, mut a, mut b) = (Plane::new(w, h), Plane::new(w, h), Plane::new(w, h));
+            for i in 0..w * h {
+                let (light, purple) = of(i % w);
+                l.d[i] = light;
+                (a.d[i], b.d[i]) = if purple { (pa, pb) } else { (0.0, 0.0) };
+            }
+            defringe(&l, &mut a, &mut b, w);
+            let row = 40 * w;
+            move |x: usize| a.d[row + x].hypot(b.d[row + x])
+        };
+        let fringe = run(&|x| (if x < 300 { 0.2 } else { 0.9 }, x == 299));
+        assert!(fringe(299) < 0.07, "{}", fringe(299));
+        let thing = run(&|x| (if x < 300 { 0.2 } else { 0.9 }, x < 300));
+        assert!((100..300).all(|x| thing(x) > 0.14), "a purple thing lost its colour");
+        let line = run(&|x| (0.5, x == 299));
+        assert!(line(299) > 0.14, "a purple line on grey lost its colour");
     }
 
     /// Bright blues are turned toward cyan, and nothing else is: the hues stay in

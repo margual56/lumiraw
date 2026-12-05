@@ -4,9 +4,21 @@ use crate::exif::{self, Entry, Ifd};
 use crate::icc::{self, Intent, Profile};
 use kit::Image;
 
-/// Display-linear -> sRGB integers.
-pub fn encode8(img: &Image, dither: bool) -> Vec<u8> {
-    let mut out = vec![0u8; img.w * img.h * 3];
+/// Display-linear -> integers in the primaries of a space (P3 has sRGB's curve),
+/// 8 bits a channel and dithered.
+pub fn encode8(img: &Image, space: Space) -> Vec<u8> {
+    match space {
+        Space::P3 => encode8_of(p3(img), img.d.len()),
+        _ => encode8_of(img.d.iter().copied(), img.d.len()),
+    }
+}
+
+fn p3(img: &Image) -> impl Iterator<Item = f32> + '_ {
+    img.px().iter().flat_map(|px| kit::SRGB_TO_P3.apply(*px))
+}
+
+fn encode8_of(lights: impl Iterator<Item = f32>, n: usize) -> Vec<u8> {
+    let mut out = vec![0u8; n];
     let mut state: u32 = 0x9E3779B9;
     let mut rand = || {
         state ^= state << 13;
@@ -14,24 +26,21 @@ pub fn encode8(img: &Image, dither: bool) -> Vec<u8> {
         state ^= state << 5;
         (state >> 8) as f32 / 16_777_216.0
     };
-    for i in 0..out.len() {
-        let mut v = kit::srgb_encode_scalar(img.d[i]) * 255.0;
-        if dither {
-            // Triangular, one code value either way: the amplitude that takes
-            // quantisation's error off the signal entirely.
-            v += rand() - rand();
-        }
-        out[i] = v.round().clamp(0.0, 255.0) as u8;
+    for (o, light) in out.iter_mut().zip(lights) {
+        // Triangular, one code value either way: the amplitude that takes
+        // quantisation's error off the signal entirely.
+        let v = kit::srgb_encode_scalar(light) * 255.0 + (rand() - rand());
+        *o = v.round().clamp(0.0, 255.0) as u8;
     }
     out
 }
 
-pub fn encode16(img: &Image) -> Vec<u16> {
-    let mut out = vec![0u16; img.w * img.h * 3];
-    for i in 0..out.len() {
-        out[i] = (kit::srgb_encode_scalar(img.d[i]) * 65535.0).round().clamp(0.0, 65535.0) as u16;
+fn encode16(img: &Image, space: Space) -> Vec<u16> {
+    let of = |v: f32| (kit::srgb_encode_scalar(v) * 65535.0).round().clamp(0.0, 65535.0) as u16;
+    match space {
+        Space::P3 => p3(img).map(of).collect(),
+        _ => img.d.iter().copied().map(of).collect(),
     }
-    out
 }
 
 /// RGBA8 for direct display in a canvas, what previews travel as.
@@ -59,6 +68,9 @@ pub struct Format {
     pub ext: &'static str,
     pub label: &'static str,
     pub mime: &'static str,
+    /// Whether the format can be written in Display P3: WebP is the browser's to
+    /// encode, from a canvas in sRGB.
+    pub p3: bool,
     /// Whether the format can hold CMYK. PNG and WebP are RGB only.
     pub cmyk: bool,
     /// Whether the format can hold an HDR picture; see `hdr`.
@@ -66,11 +78,11 @@ pub struct Format {
 }
 
 pub const FORMATS: [Format; 5] = [
-    Format { id: "png8", ext: "png", label: "PNG (8-bit)", mime: "image/png", cmyk: false, hdr: false },
-    Format { id: "png16", ext: "png", label: "PNG (16-bit)", mime: "image/png", cmyk: false, hdr: true },
-    Format { id: "jpeg", ext: "jpg", label: "JPEG", mime: "image/jpeg", cmyk: true, hdr: true },
-    Format { id: "webp", ext: "webp", label: "WebP", mime: "image/webp", cmyk: false, hdr: false },
-    Format { id: "tiff", ext: "tif", label: "TIFF (8-bit)", mime: "image/tiff", cmyk: true, hdr: true },
+    Format { id: "png8", ext: "png", label: "PNG (8-bit)", mime: "image/png", p3: true, cmyk: false, hdr: false },
+    Format { id: "png16", ext: "png", label: "PNG (16-bit)", mime: "image/png", p3: true, cmyk: false, hdr: true },
+    Format { id: "jpeg", ext: "jpg", label: "JPEG", mime: "image/jpeg", p3: true, cmyk: true, hdr: true },
+    Format { id: "webp", ext: "webp", label: "WebP", mime: "image/webp", p3: false, cmyk: false, hdr: false },
+    Format { id: "tiff", ext: "tif", label: "TIFF (8-bit)", mime: "image/tiff", p3: true, cmyk: true, hdr: true },
 ];
 
 pub fn format_spec(id: &str) -> &'static Format {
@@ -82,6 +94,8 @@ pub fn format_spec(id: &str) -> &'static Format {
 pub enum Space<'a> {
     /// What every screen and the web assume.
     Srgb,
+    /// Display P3, for a picture developed in it (`kit::Range::Wide`).
+    P3,
     /// Ink, through a CMYK profile, for print.
     Cmyk(&'a Profile, Intent),
 }
@@ -99,30 +113,34 @@ pub fn save_in(img: &Image, fmt: &str, quality: u8, meta: &[Entry], modified: Op
     check_space(fmt, space)?;
     let block = exif_block(img.w, img.h, meta, modified);
     match fmt {
-        "png16" => png_bytes(img, Depth::Sixteen, &block, meta, modified),
+        "png16" => png_bytes(img, Depth::Sixteen, &block, meta, modified, space),
         "jpeg" => jpeg_bytes(img, quality, &block, space),
         "tiff" => tiff_bytes(img, meta, modified, space),
-        _ => png_bytes(img, Depth::Eight, &block, meta, modified),
+        _ => png_bytes(img, Depth::Eight, &block, meta, modified, space),
     }
 }
 
-/// Whether a file of this format can be written in this space: CMYK needs a
-/// format that holds it and a CMYK profile.
+/// Whether a file of this format can be written in this space: P3 and CMYK need a
+/// format that holds them, and CMYK a CMYK profile.
 pub fn check_space(fmt: &str, space: Space) -> Result<(), String> {
-    let Space::Cmyk(profile, _) = space else { return Ok(()) };
     let spec = format_spec(fmt);
-    if !spec.cmyk {
-        return Err(format!("{} cannot hold CMYK; JPEG and TIFF can", spec.label));
+    match space {
+        Space::P3 if !spec.p3 => Err(format!("{} is written in sRGB", spec.label)),
+        Space::Cmyk(..) if !spec.cmyk => {
+            Err(format!("{} cannot hold CMYK; JPEG and TIFF can", spec.label))
+        }
+        Space::Cmyk(profile, _) => profile.require_cmyk(),
+        Space::Srgb | Space::P3 => Ok(()),
     }
-    profile.require_cmyk()
 }
 
 /// The picture's samples in the space, with the profile that describes them:
 /// RGB or CMYK, 8 bits a channel.
 fn samples<'a>(img: &Image, space: Space<'a>) -> Result<(Vec<u8>, &'a [u8]), String> {
-    let rgb = encode8(img, true);
+    let rgb = encode8(img, space);
     match space {
         Space::Srgb => Ok((rgb, icc::srgb_bytes())),
+        Space::P3 => Ok((rgb, icc::display_p3_bytes())),
         Space::Cmyk(profile, intent) => Ok((icc::to_cmyk8(&rgb, profile, intent)?, &profile.bytes)),
     }
 }
@@ -155,7 +173,7 @@ enum Depth {
 /// An HDR picture as a PNG: 16-bit PQ in BT.2020, which the cICP chunk says.
 pub fn pq_png(img: &Image, meta: &[Entry], modified: Option<&str>) -> Result<Vec<u8>, String> {
     let block = exif_block(img.w, img.h, meta, modified);
-    png_bytes(img, Depth::Pq, &block, meta, modified)
+    png_bytes(img, Depth::Pq, &block, meta, modified, Space::Srgb)
 }
 
 /// An HDR picture as a TIFF: linear Display P3 in 32-bit floats, 1 being the
@@ -172,16 +190,21 @@ pub fn float_tiff(mut img: Image, meta: &[Entry], modified: Option<&str>)
     Ok(buf.into_inner())
 }
 
-fn png_bytes(img: &Image, depth: Depth, block: &[u8], meta: &[Entry], modified: Option<&str>)
+fn png_bytes(img: &Image, depth: Depth, block: &[u8], meta: &[Entry], modified: Option<&str>,
+             space: Space)
     -> Result<Vec<u8>, String> {
     let mut buf: Vec<u8> = Vec::new();
     {
-        let mut enc = png::Encoder::new(&mut buf, img.w as u32, img.h as u32);
+        let mut info = png::Info::with_size(img.w as u32, img.h as u32);
+        if matches!(space, Space::P3) {
+            info.icc_profile = Some(icc::display_p3_bytes().into());
+        }
+        let mut enc = png::Encoder::with_info(&mut buf, info).map_err(|e| e.to_string())?;
         enc.set_color(png::ColorType::Rgb);
         enc.set_depth(if depth == Depth::Eight { png::BitDepth::Eight }
                       else { png::BitDepth::Sixteen });
         enc.set_compression(png::Compression::Fast);
-        if depth != Depth::Pq {
+        if depth != Depth::Pq && matches!(space, Space::Srgb) {
             enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
         }
         // PNG's own text chunks as well as the EXIF block: plenty of viewers
@@ -215,8 +238,8 @@ fn png_bytes(img: &Image, depth: Depth, block: &[u8], meta: &[Entry], modified: 
                 .map_err(|e| e.to_string())?;
         }
         let bytes = match depth {
-            Depth::Eight => encode8(img, true),
-            Depth::Sixteen => encode16(img).into_iter().flat_map(u16::to_be_bytes).collect(),
+            Depth::Eight => encode8(img, space),
+            Depth::Sixteen => encode16(img, space).into_iter().flat_map(u16::to_be_bytes).collect(),
             Depth::Pq => img.px().iter()
                 .flat_map(|px| kit::SRGB_TO_BT2020.apply(*px))
                 .flat_map(|v| ((kit::pq_encode_scalar(v) * 65535.0).round() as u16).to_be_bytes())
@@ -233,7 +256,7 @@ fn jpeg_bytes(img: &Image, quality: u8, block: &[u8], space: Space)
     // The encoder writes CMYK the way Photoshop does (Adobe APP14, inverted),
     // which is what every reader expects of a CMYK JPEG.
     let colour = match space {
-        Space::Srgb => jpeg_encoder::ColorType::Rgb,
+        Space::Srgb | Space::P3 => jpeg_encoder::ColorType::Rgb,
         Space::Cmyk(..) => jpeg_encoder::ColorType::Cmyk,
     };
     write_jpeg(&data, (img.w, img.h), colour, quality, true, &[exif_segment(block)], Some(profile))
@@ -282,7 +305,7 @@ fn tiff_bytes(img: &Image, meta: &[Entry], modified: Option<&str>, space: Space)
         // own instantiation.
         let (w, h) = (img.w as u32, img.h as u32);
         match space {
-            Space::Srgb => tiff_image::<_, RGB8>(&mut enc, w, h, &data, meta, modified, profile),
+            Space::Srgb | Space::P3 => tiff_image::<_, RGB8>(&mut enc, w, h, &data, meta, modified, profile),
             Space::Cmyk(..) => tiff_image::<_, CMYK8>(&mut enc, w, h, &data, meta, modified, profile),
         }?;
     }

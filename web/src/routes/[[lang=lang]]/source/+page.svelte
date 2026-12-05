@@ -151,6 +151,8 @@
       por nombre, tamaño y fecha de modificación, hasta 300 archivos
       ({@render f('web/src/lib/memory.js')}); el idioma; si quieres enderezar automáticamente;
       y lo que escribes en las calculadoras, con tus sitios guardados.</li>
+    <li>En el archivo de ajustes, si guardas uno, donde tú elijas: el nombre, el tamaño y los
+      ajustes de cada foto, y si está marcada para exportar ({@render f('web/src/lib/edits.svelte.js')}).</li>
     <li>En la caché del service worker ({@render f('web/src/service-worker.js')}): los archivos
       de la propia aplicación, para que funcione sin conexión, y hasta 500 archivos de previsión,
       relieve y atlas de las calculadoras, para no volver a pedirlos. La aplicación de escritorio
@@ -340,6 +342,8 @@
       name, size and modification date, up to 300 files ({@render f('web/src/lib/memory.js')});
       the language; whether to straighten automatically; and what you type in the calculators,
       with your saved spots.</li>
+    <li>In the edits file, if you save one, wherever you choose: each photo's name, size,
+      settings and whether it's marked for export ({@render f('web/src/lib/edits.svelte.js')}).</li>
     <li>In the service worker's cache ({@render f('web/src/service-worker.js')}): the app's own
       files, so it works offline, and up to 500 forecast, terrain and atlas files from the
       calculators, so they aren't asked for again. The desktop app keeps those files in its

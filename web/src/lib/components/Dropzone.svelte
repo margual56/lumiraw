@@ -3,6 +3,7 @@
   import { t } from '$lib/i18n.svelte.js';
   import { RAW_ACCEPT } from '$lib/format.js';
   import { filesFromDrop } from '$lib/roll.svelte.js';
+  import { SUFFIX } from '$lib/edits.svelte.js';
 
   let { onpick } = $props();
   let over = $state(false);
@@ -27,7 +28,7 @@
   <input
     type="file"
     multiple
-    accept={RAW_ACCEPT}
+    accept={`${RAW_ACCEPT},${SUFFIX}`}
     onchange={(e) => take(e.currentTarget.files)}
   />
   <strong>

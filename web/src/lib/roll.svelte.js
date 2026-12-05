@@ -8,6 +8,8 @@ import { t } from './i18n.svelte.js';
 import { errorText, isRaw } from './format.js';
 import { zip } from './zip.js';
 import { stamp } from './wasm/stamp.js';
+import { NAME } from './brand.js';
+import { edits, isEditsFile, readEdits, rememberEdits, applyEdits, dropEditsFile } from './edits.svelte.js';
 
 let keys = 0;
 
@@ -37,22 +39,60 @@ export async function filesFromDrop(dataTransfer) {
   return out;
 }
 
-/** Start a roll from whatever was dropped or chosen, and open its first frame. */
+/** Start a roll from whatever was dropped or chosen, and open its first frame.
+ *  An edits file dropped along with the raws puts back what it kept. */
 export async function pickMany(files) {
   const raws = [...files].filter((f) => isRaw(f.name))
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  const editsFile = [...files].find(isEditsFile);
   if (!raws.length) {
     // A single non-raw goes through anyway, so the decoder can say what it is.
     if (files.length === 1) return openFile(files[0], { roll: [files[0]] });
     app.message = t('roll.none');
     return;
   }
-  const skipped = files.length - raws.length;
+  let photos = null;
+  if (editsFile) {
+    try {
+      photos = await readEdits(editsFile);
+      rememberEdits(raws, photos);
+    } catch {
+      photos = null;
+    }
+  }
+  const skipped = files.length - raws.length - (editsFile ? 1 : 0);
   await openFile(raws[0], { roll: raws });
-  if (skipped > 0 && app.id) app.message = t('roll.skipped', { count: skipped });
+  if (!app.id) return;
+  if (photos) {
+    const { count } = applyEdits(photos);
+    edits.note = t('edits.loaded', { count, total: raws.length });
+  } else if (editsFile) {
+    edits.note = t('edits.unreadable', { name: editsFile.name, app: NAME });
+  }
+  if (skipped > 0) app.message = t('roll.skipped', { count: skipped });
+}
+
+/** Put the edits an edits file kept onto the open roll. */
+export async function loadEdits(file) {
+  let photos;
+  try {
+    photos = await readEdits(file);
+  } catch {
+    edits.note = t('edits.unreadable', { name: file.name, app: NAME });
+    return;
+  }
+  const { count, current } = applyEdits(photos);
+  if (current) {
+    // One step in the history, so it can be undone like any other.
+    const deep = !!current.deep_denoise;
+    app.settings = { ...current, deep_denoise: !!app.settings.deep_denoise };
+    if (deep !== !!app.settings.deep_denoise) await setDeepDenoise(deep);
+  }
+  edits.note = t('edits.loaded', { count, total: app.roll.length });
 }
 
 function newRoll(files) {
+  dropEditsFile();
   for (const item of app.roll) if (item.thumb) URL.revokeObjectURL(item.thumb);
   app.roll = files.map((file) => ({
     key: ++keys, name: file.name, file, thumb: '', keep: true, settings: null, failed: false,
@@ -150,6 +190,14 @@ export function openAt(index) {
   const item = app.roll[index];
   if (!item || index === app.rollAt) return;
   return openFile(item.file, { index });
+}
+
+/** The photograph marked for export before (-1) or after (1) the open one, or -1. */
+export function markedFrom(direction) {
+  const marked = app.roll.flatMap((item, i) => (item.keep ? [i] : []));
+  const found = direction < 0 ? marked.findLast((i) => i < app.rollAt)
+    : marked.find((i) => i > app.rollAt);
+  return found ?? -1;
 }
 
 /** Thumbnails, one after another, behind whatever else the worker is doing.

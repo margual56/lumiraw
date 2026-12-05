@@ -11,7 +11,7 @@ pub use bracket::{finding_json, notes_json, Bracket, FrameInfo};
 pub use grades::{clear_cube, curves, load_cube, looks, CubeInfo};
 pub use photo::{ColourSpace, Developed, Encoded, Export, Exported, Photo, Size};
 pub use lumiraw_core::icc::Intent;
-pub use stack::{Stack, StackMode};
+pub use stack::Stack;
 pub use lumiraw_core::models;
 
 pub use lumiraw_core::grade::Settings as Edit;
@@ -101,6 +101,12 @@ pub fn exposure(bytes: &[u8]) -> serde_json::Value {
     serde_json::json!({"iso": m.iso, "shutter_s": m.shutter_s, "aperture": m.aperture,
                        "exposure_comp": m.exposure_comp, "focal_mm": m.focal_mm,
                        "captured_s": m.captured_s})
+}
+
+/// The mount whose lenses a file's would be among, if `lenses` has not got them.
+pub fn missing_mount(bytes: &[u8], lenses: &Lenses) -> Option<String> {
+    let m = lumiraw_core::decode::metadata(bytes);
+    lenses.0.missing_mount(&m.make, &m.model)
 }
 
 /// The export formats, for a picker: `{id, label, ext, mime, p3, cmyk, hdr}` each.

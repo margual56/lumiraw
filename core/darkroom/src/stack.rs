@@ -1,35 +1,52 @@
 //! Many frames of one scene stacked into one photograph: averaged, the median,
-//! the brightest, or the sharpest of each part.
+//! the brightest, or the sharpest of each part; or several side by side, stitched.
 
 use crate::{DecodeError, Lenses, Photo};
 use lumiraw_core::merge::Frame;
+use lumiraw_core::pano::Stitcher;
 use lumiraw_core::stack::{Added, Mode, Notes, Options, Stacker};
 use serde_json::{json, Value};
 
-pub use lumiraw_core::stack::Mode as StackMode;
+/// The code of a panorama, among the stack's modes.
+const PANORAMA: &str = "pano";
 
 /// A stack being gathered: each frame is decoded, lined up and folded in as
-/// it arrives, and let go.
-pub struct Stack(Stacker);
+/// it arrives, and let go. A panorama's are kept until it is stitched.
+pub enum Stack {
+    Fold(Stacker),
+    Panorama(Stitcher),
+}
 
 impl Stack {
-    pub fn new(mode: Mode, align: bool) -> Stack {
-        Stack(Stacker::new(Options::new(mode, align)))
+    /// By its mode's code; none if there is no such mode.
+    pub fn begin(code: &str, align: bool) -> Option<Stack> {
+        if code == PANORAMA {
+            return Some(Stack::Panorama(Stitcher::new()));
+        }
+        Some(Stack::Fold(Stacker::new(Options::new(Mode::from_code(code)?, align))))
     }
 
-    /// Decode a frame and fold it in.
-    pub fn add(&mut self, name: &str, bytes: &[u8]) -> Result<Added, DecodeError> {
-        Ok(self.0.add(Frame::open(name, bytes)?).clone())
+    /// Decode a frame and fold it in. A panorama's lenses are corrected on the way.
+    pub fn add(&mut self, name: &str, bytes: &[u8], lenses: Option<&Lenses>)
+               -> Result<Added, DecodeError> {
+        let frame = Frame::open(name, bytes)?;
+        Ok(match self {
+            Stack::Fold(stack) => stack.add(frame),
+            Stack::Panorama(pano) => pano.add(frame, lenses.map(|l| &l.0)),
+        }.clone())
     }
 
     /// The stacked photograph, ready to develop. The page reports the
     /// progress, frame by frame, so this does not.
     pub fn finish(self, lenses: Option<&Lenses>) -> Result<(Photo, Value), String> {
-        let mode = self.0.mode();
-        let (image, reference, notes) = self.0.finish()?;
-        let photo = Photo::from_merge(&format!("{} (stacked)", reference.name), image,
+        let (code, done, stacked) = match self {
+            Stack::Fold(stack) => (stack.mode().code(), "stacked", stack.finish()),
+            Stack::Panorama(pano) => (PANORAMA, "stitched", pano.finish()),
+        };
+        let (image, reference, notes) = stacked?;
+        let photo = Photo::from_merge(&format!("{} ({done})", reference.name), image,
                                       reference.meta, reference.exif, lenses);
-        Ok((photo, notes_json(mode, &notes)))
+        Ok((photo, notes_json(code, &notes)))
     }
 }
 
@@ -44,9 +61,9 @@ pub fn added_json(a: &Added) -> Value {
     })
 }
 
-fn notes_json(mode: Mode, notes: &Notes) -> Value {
+fn notes_json(mode: &str, notes: &Notes) -> Value {
     json!({
-        "mode": mode.code(),
+        "mode": mode,
         "frames": notes.added.len(),
         "used": notes.used,
         "added": notes.added.iter().map(added_json).collect::<Vec<_>>(),

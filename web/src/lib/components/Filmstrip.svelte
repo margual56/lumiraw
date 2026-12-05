@@ -1,11 +1,11 @@
 <script>
   /** The roll, along the bottom: every raw dropped together. Folded, it is
    *  one line that steps through the photographs marked for export. */
-  import { app, settingsKey } from '$lib/state.svelte.js';
+  import { app, UPLOAD } from '$lib/state.svelte.js';
   import { t } from '$lib/i18n.svelte.js';
   import { openAt, markedFrom, loadEdits } from '$lib/roll.svelte.js';
-  import { edits, editsChanged, saveEdits, SUFFIX } from '$lib/edits.svelte.js';
-  import { readStored } from '$lib/stored.js';
+  import { edits, saveEdits, SUFFIX } from '$lib/edits.svelte.js';
+  import { readStored, writeStored } from '$lib/stored.js';
 
   const STORE = 'lumiraw.strip';
 
@@ -14,30 +14,20 @@
   const current = $derived(app.roll[app.rollAt]);
   const previous = $derived(markedFrom(-1));
   const next = $derived(markedFrom(1));
+  // What opening or loading last had to say; the drop zone shows it before that.
+  const said = $derived(app.step !== UPLOAD ? app.message : '');
 
   let folded = $state(!!readStored(STORE).folded);
   let picker = $state();
 
   function fold(value) {
     folded = value;
-    try {
-      localStorage.setItem(STORE, JSON.stringify({ folded: value }));
-    } catch {
-      // Not kept: it folds for this visit only.
-    }
+    writeStored(STORE, { folded: value });
   }
 
   function setAll(keep) {
     for (const item of app.roll) item.keep = keep;
   }
-
-  // Any change to what the edits file holds: the settings, the marks, or
-  // which photograph is open.
-  $effect(() => {
-    settingsKey();
-    for (const item of app.roll) void item.keep;
-    editsChanged();
-  });
 
   async function picked(event) {
     const file = event.currentTarget.files?.[0];
@@ -46,8 +36,9 @@
   }
 </script>
 
-{#if app.roll.length > 1 && folded}
-  <section class="strip folded" aria-label={t('roll.title')}>
+{#if app.roll.length > 1}
+  <section class="strip" class:folded aria-label={t('roll.title')}>
+  {#if folded}
     <button type="button" class="step" disabled={previous < 0 || app.busy}
             onclick={() => openAt(previous)} title={t('roll.previous')}
             aria-label={t('roll.previous')}>‹</button>
@@ -59,7 +50,7 @@
         {current?.keep ? t('roll.place', { n: place, kept }) : t('roll.unmarked', { kept })}
       </span>
       <span class="name">{current?.name}</span>
-      {#if edits.note}<span class="note">{edits.note}</span>{/if}
+      {#if said}<span class="note">{said}</span>{/if}
       {#if current}
         <label class="mark">
           <input type="checkbox" bind:checked={current.keep} />
@@ -68,15 +59,13 @@
       {/if}
     </span>
     <button type="button" class="link" onclick={() => fold(false)}>{t('roll.unfold')}</button>
-  </section>
-{:else if app.roll.length > 1}
-  <section class="strip" aria-label={t('roll.title')}>
+  {:else}
     <div class="head">
       <span>{t('roll.count', { kept, total: app.roll.length })}</span>
       <button type="button" class="link" onclick={() => setAll(kept < app.roll.length)}>
         {kept < app.roll.length ? t('roll.all') : t('roll.none_kept')}
       </button>
-      {#if edits.note}<span class="note">{edits.note}</span>{/if}
+      {#if said}<span class="note">{said}</span>{/if}
       <span class="spacer"></span>
       {#if edits.name}
         <span class:error={edits.error} title={edits.error}>
@@ -108,6 +97,7 @@
         </li>
       {/each}
     </ol>
+  {/if}
   </section>
 {/if}
 
@@ -123,11 +113,11 @@
   .head {
     display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline;
     @include small(12px); color: var(--color-muted); margin-bottom: 6px;
-    .link {
-      all: unset; cursor: pointer; color: var(--color-accent); @include small(12px);
-      @include phone { padding: 8px 0; }
-      &:hover { text-decoration: underline; }
-    }
+  }
+  .link {
+    all: unset; cursor: pointer; color: var(--color-accent); @include small(12px);
+    @include phone { padding: 8px 0; }
+    &:hover { text-decoration: underline; }
   }
   .spacer { flex: 1; }
   .note { color: var(--color-ink); }
@@ -153,10 +143,6 @@
       border: 1px solid var(--color-line); color: var(--color-ink);
       &:hover:not(:disabled) { border-color: var(--color-accent); }
       &:disabled { opacity: .35; cursor: default; }
-    }
-    .link {
-      all: unset; cursor: pointer; color: var(--color-accent); @include small(12px);
-      &:hover { text-decoration: underline; }
     }
   }
   ol {

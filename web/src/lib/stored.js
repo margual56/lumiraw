@@ -6,3 +6,12 @@ export function readStored(key) {
     return {};
   }
 }
+
+/** Keep `value` under `key` in this browser, if it will take it. */
+export function writeStored(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Full or refused: it holds for this visit only.
+  }
+}

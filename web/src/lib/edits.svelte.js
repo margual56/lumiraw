@@ -5,8 +5,8 @@
  * every change, so a crash loses nothing; elsewhere it is downloaded.
  */
 
-import { app, usable } from './state.svelte.js';
-import { fileKey, recall, remember } from './memory.js';
+import { app, settingsKey, usable } from './state.svelte.js';
+import { fileKey, recallAll, rememberMany } from './memory.js';
 import { saveFile } from './format.js';
 
 export const SUFFIX = '.lumiraw.json';
@@ -16,16 +16,17 @@ const SETTLE_MS = 1500;
 
 export const isEditsFile = (file) => file.name.toLowerCase().endsWith(SUFFIX);
 
-/** The file being kept up to date, by name, or '' when there is none; and
- *  what loading one last found. */
-export const edits = $state({ name: '', error: '', note: '' });
+/** The file being kept up to date, by name, or '' when there is none. */
+export const edits = $state({ name: '', error: '' });
 
 let handle = null;
 let timer = null;
+let unwatch = null;
 let writing = Promise.resolve();
 
 /** Everything there is to keep about the roll, as it stands. */
 function snapshot() {
+  const remembered = recallAll();
   return {
     kind: KIND,
     version: VERSION,
@@ -35,7 +36,7 @@ function snapshot() {
       keep: item.keep,
       settings: i === app.rollAt && app.id
         ? $state.snapshot(app.settings)
-        : (item.settings ?? recall(fileKey(item.file))),
+        : (item.settings ?? remembered[fileKey(item.file)] ?? null),
     })),
   };
 }
@@ -78,29 +79,37 @@ export async function saveEdits() {
   }
   edits.name = handle.name;
   await write();
-}
-
-/** Something about the roll changed: write it out once it settles. */
-export function editsChanged() {
-  if (!handle) return;
-  clearTimeout(timer);
-  timer = setTimeout(write, SETTLE_MS);
+  // From now on, any change to what the file holds (the settings, the marks,
+  // or which photograph is open) writes it again once things settle.
+  unwatch ??= $effect.root(() => {
+    $effect(() => {
+      settingsKey();
+      for (const item of app.roll) void item.keep;
+      clearTimeout(timer);
+      timer = setTimeout(write, SETTLE_MS);
+    });
+  });
 }
 
 /** A new roll is not the one the file describes. */
 export function dropEditsFile() {
   clearTimeout(timer);
+  unwatch?.();
+  unwatch = null;
   handle = null;
   edits.name = '';
   edits.error = '';
-  edits.note = '';
 }
 
-/** The photographs an edits file describes, or an error for one that is not. */
+/** The photographs an edits file describes, or null for a file that is not one. */
 export async function readEdits(file) {
-  const data = JSON.parse(await file.text());
-  if (data?.kind !== KIND || !Array.isArray(data.photos)) throw new Error('not an edits file');
-  return data.photos.filter((p) => typeof p?.name === 'string');
+  try {
+    const data = JSON.parse(await file.text());
+    if (data?.kind !== KIND || !Array.isArray(data.photos)) return null;
+    return data.photos.filter((p) => typeof p?.name === 'string');
+  } catch {
+    return null;
+  }
 }
 
 /** For each file, what the edits say about it: by name and size, or by name
@@ -112,11 +121,22 @@ function match(files, photos) {
   });
 }
 
-/** Keep the settings in this browser's memory, where opening a file looks for
- *  them. Done before a roll opens, so its first photograph opens edited. */
-export function rememberEdits(files, photos) {
-  match(files, photos).forEach((photo, i) => {
-    if (photo?.settings) remember(fileKey(files[i]), photo.settings);
+/**
+ * Keep the edits' settings in this browser's memory, where opening a file
+ * looks for them, but for the file at `skip`, whose settings the caller puts
+ * on the page itself. Returns what was found for each file.
+ */
+export function rememberEdits(files, photos, skip = -1) {
+  const found = match(files, photos);
+  rememberMany(found.flatMap((photo, i) =>
+    (photo?.settings && i !== skip ? [[fileKey(files[i]), photo.settings]] : [])));
+  return found;
+}
+
+/** The marks the edits kept, onto the open roll. */
+export function applyMarks(found) {
+  found.forEach((photo, i) => {
+    if (typeof photo?.keep === 'boolean') app.roll[i].keep = photo.keep;
   });
 }
 
@@ -125,16 +145,11 @@ export function rememberEdits(files, photos) {
  * the settings for the one open now, if the file has any.
  */
 export function applyEdits(photos) {
-  const found = match(app.roll.map((item) => item.file), photos);
-  let current = null;
+  const found = rememberEdits(app.roll.map((item) => item.file), photos, app.rollAt);
+  applyMarks(found);
   found.forEach((photo, i) => {
-    if (!photo) return;
-    const item = app.roll[i];
-    if (typeof photo.keep === 'boolean') item.keep = photo.keep;
-    if (!photo.settings) return;
-    remember(fileKey(item.file), photo.settings);
-    if (i === app.rollAt) current = usable(photo.settings);
-    else item.settings = usable(photo.settings);
+    if (photo?.settings && i !== app.rollAt) app.roll[i].settings = usable(photo.settings);
   });
-  return { count: found.filter(Boolean).length, current };
+  const own = found[app.rollAt]?.settings;
+  return { count: found.filter(Boolean).length, current: own ? usable(own) : null };
 }

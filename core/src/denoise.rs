@@ -15,6 +15,7 @@
 use crate::raw::CFA;
 use critic::graph::Graph;
 use kit::Plane;
+use rayon::prelude::*;
 
 /// The scale the network's training data was in: a 10-bit sensor's range
 /// above black.
@@ -198,10 +199,17 @@ pub fn denoise(cfa: &mut Plane, pattern: &CFA, area: (usize, usize, usize, usize
     let tiles_x = pw.div_ceil(step);
     let tiles_y = ph.div_ceil(step);
     let source = packed.clone();
-    let mut input = vec![0f32; tile * tile * 4];
-    for ty in 0..tiles_y {
-        for tx in 0..tiles_x {
-            let (ox, oy) = ((tx * step) as isize - MARGIN as isize, (ty * step) as isize - MARGIN as isize);
+    // A tile per thread at a time, written back between rounds, where the
+    // progress can be told.
+    let origin = |tx: usize, ty: usize| ((tx * step) as isize - MARGIN as isize,
+                                         (ty * step) as isize - MARGIN as isize);
+    let tiles: Vec<(usize, usize)> = (0..tiles_y)
+        .flat_map(|ty| (0..tiles_x).map(move |tx| (tx, ty))).collect();
+    let at_once = rayon::current_num_threads();
+    for (k, batch) in tiles.chunks(at_once).enumerate() {
+        let outs: Vec<Vec<f32>> = batch.par_iter().map(|&(tx, ty)| {
+            let (ox, oy) = origin(tx, ty);
+            let mut input = vec![0f32; tile * tile * 4];
             for y in 0..tile {
                 let syy = kit::reflect(oy + y as isize, ph);
                 for x in 0..tile {
@@ -212,7 +220,10 @@ pub fn denoise(cfa: &mut Plane, pattern: &CFA, area: (usize, usize, usize, usize
                     }
                 }
             }
-            let out = net.run(input.clone()).swap_remove(0);
+            net.run(input).swap_remove(0)
+        }).collect();
+        for (&(tx, ty), out) in batch.iter().zip(outs) {
+            let (ox, oy) = origin(tx, ty);
             for y in MARGIN..tile - MARGIN {
                 let py = oy + y as isize;
                 if py < 0 || py >= ph as isize {
@@ -230,8 +241,8 @@ pub fn denoise(cfa: &mut Plane, pattern: &CFA, area: (usize, usize, usize, usize
                     }
                 }
             }
-            progress((ty * tiles_x + tx + 1) as f32 / (tiles_x * tiles_y) as f32);
         }
+        progress((k * at_once + batch.len()) as f32 / tiles.len() as f32);
     }
     for y in 0..ph {
         let r0 = (sy + 2 * y) * cfa.w + sx;

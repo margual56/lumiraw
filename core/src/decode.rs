@@ -31,6 +31,8 @@ pub struct Meta {
     /// How far away the lens was focused, in metres; zero when the file does
     /// not say, infinite at infinity.
     pub focus_m: f32,
+    /// The noise the sensor's values had before deep noise reduction, when it ran.
+    pub denoised: Option<crate::denoise::Noise>,
     /// Whether the file's own gain maps have evened the lens's shading already.
     pub shading_evened: bool,
     /// How many stops of exposure a merged frame was put together from; zero
@@ -39,13 +41,14 @@ pub struct Meta {
     /// How many stops of highlights a merged frame holds above what its
     /// reference frame could: that frame's ceiling is at 2 to the minus this.
     pub kept_above_stops: f32,
+    /// The part of a merged frame that every one of its frames covers, where that
+    /// is not all of it.
+    pub covered: Option<crate::geometry::Rect>,
 }
 
 pub struct Decoded {
     pub img: Image,
     pub meta: Meta,
-    /// What deep noise reduction measured, when it ran.
-    pub denoised: Option<crate::denoise::Noise>,
     /// How near each pixel came to clipping on the sensor, in 255ths of the
     /// ceiling of its fullest channel, in the same orientation as `img`. Empty
     /// unless asked for: only a merge needs it, because after the colour
@@ -70,6 +73,11 @@ pub fn decode(bytes: &[u8], denoiser: Option<Denoiser>) -> Result<Decoded, Decod
     }
     if meta.model.is_empty() {
         meta.model = raw.model.clone();
+    }
+    if let Some(kept) = raw.merged {
+        let mut img = Image { w: raw.width, h: raw.height, d: raw.data };
+        kept.restore(&mut img, &mut meta);
+        return Ok(Decoded { img, meta, saturation: Vec::new() });
     }
     meta.embedded_lens = embedded_lens(bytes, &meta.make);
     // rawler's lens numbers are sometimes wrong ("Viltrox 40mm F2.5" for a
@@ -154,7 +162,7 @@ fn embedded_lens(bytes: &[u8], make: &str) -> Option<crate::lensdb::Embedded> {
 
 /// Sensor values to linear sRGB: levels, (noise reduction,) white balance,
 /// demosaic, highlight reconstruction, colour matrix, orientation.
-fn develop_raw(raw: &raw::Raw, meta: Meta, denoiser: Option<Denoiser>) -> Decoded {
+fn develop_raw(raw: &raw::Raw, mut meta: Meta, denoiser: Option<Denoiser>) -> Decoded {
     // Black/white levels + camera white balance.
     // dcraw normalises the multipliers by the largest one, so no channel can
     // clip further than the raw already did.
@@ -165,7 +173,6 @@ fn develop_raw(raw: &raw::Raw, meta: Meta, denoiser: Option<Denoiser>) -> Decode
     }
 
     let (x0, y0, w, h) = raw.area;
-    let mut denoised = None;
     let mut cam = match &raw.layout {
         raw::Layout::Mosaic(cfa) => {
             let mut cfa_plane = raw.normalised_mosaic(cfa);
@@ -173,7 +180,7 @@ fn develop_raw(raw: &raw::Raw, meta: Meta, denoiser: Option<Denoiser>) -> Decode
             // Before white balance: the network was trained on the sensor's
             // own noise, with no channel scaled yet.
             if let Some(d) = denoiser {
-                denoised = crate::denoise::denoise(&mut cfa_plane, cfa, raw.area, d.net, d.progress);
+                meta.denoised = crate::denoise::denoise(&mut cfa_plane, cfa, raw.area, d.net, d.progress);
             }
             raw.even_out(&mut cfa_plane);
             for (y, row) in cfa_plane.d.chunks_exact_mut(raw.width).enumerate() {
@@ -231,7 +238,7 @@ fn develop_raw(raw: &raw::Raw, meta: Meta, denoiser: Option<Denoiser>) -> Decode
         o => o,
     };
     let saturation = orient_plane(saturation, cam.w, cam.h, orientation);
-    Decoded { img: orient(cam, orientation), meta, denoised, saturation }
+    Decoded { img: orient(cam, orientation), meta, saturation }
 }
 
 /// A small picture of the file for a filmstrip, from the JPEG the camera
@@ -604,9 +611,50 @@ fn cam_to_srgb(xyz_to_cam: &Mat3) -> Mat3 {
 pub fn demosaic_any(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usize, h: usize) -> Image {
     if pattern.width == 2 && pattern.height == 2 {
         demosaic(cfa, pattern, x0, y0, w, h)
+    } else if pattern.width == 6 && pattern.height == 6 {
+        xtrans(cfa, pattern, x0, y0, w, h)
     } else {
         demosaic_pattern(cfa, pattern, x0, y0, w, h)
     }
+}
+
+/// The border Markesteijn's algorithm does not fill, rounded up to whole X-Trans
+/// patterns.
+const XTRANS_EDGE: usize = 18;
+
+/// Demosaic an X-Trans mosaic, with Markesteijn's algorithm, in square roots for
+/// the reasons `demosaic` gives.
+fn xtrans(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usize, h: usize) -> Image {
+    use rawler::imgop::sensor::{xtrans::markesteijn::XTransMarkesteijnDemosaic, Demosaic};
+    use rawler::imgop::{Dim2, Point, Rect};
+    // Past the sensor's edge, the photosite whole patterns back inside.
+    let inside = |i: usize, from: usize, n: usize| {
+        let at = (from + i) as isize - XTRANS_EDGE as isize;
+        let over = (-at).max(at - (n as isize - 1)).max(0);
+        let back = (over + 5) / 6 * 6;
+        if at < 0 { (at + back) as usize } else { (at - back) as usize }
+    };
+    let (pw, ph) = (w + 2 * XTRANS_EDGE, h + 2 * XTRANS_EDGE);
+    let columns: Vec<usize> = (0..pw).map(|x| inside(x, x0, cfa.w)).collect();
+    let mut roots = Vec::with_capacity(pw * ph);
+    for y in 0..ph {
+        let row = &cfa.d[inside(y, y0, cfa.h) * cfa.w..][..cfa.w];
+        roots.extend(columns.iter().map(|x| root(row[*x] + ROOT_FROM)));
+    }
+    let roots = rawler::pixarray::PixF32::new_with(roots, pw, ph);
+    let whole = Rect::new(Point::new(0, 0), Dim2::new(pw, ph));
+    let mut colour = XTransMarkesteijnDemosaic::new_pass_1()
+        .demosaic(&roots, &pattern.shift(x0, y0), &Default::default(), whole);
+    drop(roots);
+    // Moved up over the border, in place: a large sensor leaves no room for two.
+    for y in 0..h {
+        let from = (y + XTRANS_EDGE) * pw + XTRANS_EDGE;
+        for x in 0..w {
+            colour.data[y * w + x] = colour.data[from + x].map(light);
+        }
+    }
+    colour.data.truncate(w * h);
+    Image { w, h, d: colour.data.into_flattened() }
 }
 
 /// Demosaic any RGB pattern, by colour difference.
@@ -749,6 +797,18 @@ const ROOT_FROM: f32 = 0.02;
 const STRIP: usize = 64;
 const REACH: usize = 6;
 
+/// The square root of a value lifted by `ROOT_FROM`, its sign kept.
+#[inline]
+fn root(v: f32) -> f32 {
+    v.abs().sqrt().copysign(v)
+}
+
+/// The value whose lifted square root this is.
+#[inline]
+fn light(root: f32) -> f32 {
+    root * root.abs() - ROOT_FROM
+}
+
 /// A Bayer mosaic to a picture. Green goes where it is missing along the rows or
 /// along the columns, whichever its difference from the other colour changes
 /// less along, and red and blue by their differences from it; in square roots,
@@ -776,7 +836,7 @@ pub fn demosaic(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usize, h: u
                 *v = from[*x] + ROOT_FROM;
             }
             for v in row.iter_mut() {
-                *v = v.abs().sqrt().copysign(*v);
+                *v = root(*v);
             }
         }
         strip_of.find_green(greens, bh);
@@ -799,7 +859,6 @@ pub fn demosaic(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usize, h: u
             }
             let (red, blue) = if phase[y & 1][1 - greens[y & 1]] == 0 { (&beside, &other) }
                               else { (&other, &beside) };
-            let light = |r: f32| r * r.abs() - ROOT_FROM;
             for (((px, r), g), b) in line.as_chunks_mut::<3>().0.iter_mut().zip(red).zip(green).zip(blue) {
                 *px = [light(*r), light(*g), light(*b)];
             }
@@ -1185,6 +1244,32 @@ mod tests {
         method(&plane, cfa, 0, 0, truth.w, truth.h)
     }
 
+    /// An X-Trans mosaic keeps its colours wherever the area starts, and has no
+    /// colour along an edge that has none.
+    #[test]
+    fn an_xtrans_mosaic_is_demosaiced() {
+        let cfa = CFA::new("GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG");
+        let (w, h) = (96usize, 90usize);
+        let grey = |x: usize, y: usize| if y * 3 + x > 190 { 0.7 } else { 0.05 };
+        for (x0, y0) in [(0, 0), (1, 0), (3, 4), (5, 5)] {
+            let mut flat = Plane::new(w + x0, h + y0);
+            let mut edge = flat.clone();
+            for y in 0..flat.h {
+                for x in 0..flat.w {
+                    flat.d[y * flat.w + x] = [0.6, 0.4, 0.1][cfa.color_at(y, x)];
+                    edge.d[y * flat.w + x] = grey(x, y);
+                }
+            }
+            for px in demosaic_any(&flat, &cfa, x0, y0, w, h).px() {
+                assert!((0..3).all(|c| (px[c] - [0.6, 0.4, 0.1][c]).abs() < 0.01), "{x0},{y0}: {px:?}");
+            }
+            let out = demosaic_any(&edge, &cfa, x0, y0, w, h);
+            let mean = out.px().iter().map(|p| (p[0] - p[1]).abs() + (p[2] - p[1]).abs()).sum::<f32>()
+                / (w * h) as f32;
+            assert!(mean < 0.02, "{x0},{y0}: colour {mean}");
+        }
+    }
+
     /// A photosite alone in the dark is mended; a star, which lights those beside
     /// it, and noise are not.
     #[test]
@@ -1449,6 +1534,9 @@ pub fn collect_exif(bytes: &[u8]) -> Vec<crate::exif::Entry> {
         0x0117, 0x011C, 0x0118, 0x0119, 0x013D, 0x0142, 0x0143, 0x0144, 0x0145, 0x014A,
         0x0201, 0x0202, 0x828D, 0x828E, 0x8769, 0x8825, 0xC61A, 0xC61B, 0xC61C, 0xC61D,
         0xC61E, 0xC61F, 0xC620, 0xC621, 0xC622, 0xC623, 0xC624, 0xC625, 0xC626, 0xC627,
+        // SampleFormat; DNGVersion to UniqueCameraModel; AsShotNeutral,
+        // BaselineExposure and CalibrationIlluminant1.
+        0x0153, 0xC612, 0xC613, 0xC614, 0xC628, 0xC62A, 0xC65A,
         // DNGPrivateData: four bytes that are an *offset* into the raw, where
         // the vendor's private block lives.
         0xC634,

@@ -55,8 +55,8 @@
       de dnglab, incluido en {@render f('core/vendor/rawler/')}. El resto del código solo habla
       con él a través de {@render f('core/src/raw.rs')}.</li>
     <li><strong>Revelar el sensor.</strong> {@render f('core/src/decode.rs')} resta el nivel de
-      negro, aplica el balance de blancos de la cámara, interpola el mosaico de color (Malvar,
-      He y Cutler para el patrón Bayer habitual; diferencia de color para X-Trans y otros),
+      negro, aplica el balance de blancos de la cámara, interpola el mosaico de color (siguiendo
+      los bordes en el patrón Bayer habitual; Markesteijn en X-Trans; diferencia de color en otros),
       reconstruye las luces quemadas y pasa los colores de la cámara a sRGB lineal.</li>
     <li><strong>Leer los metadatos.</strong> {@render f('core/src/exif.rs')} lee el EXIF y
       {@render f('core/src/profile.rs')} deduce de él lo que importa para revelar: cuánto ruido
@@ -243,8 +243,8 @@
       vendored in {@render f('core/vendor/rawler/')}. The rest of the code only talks to it
       through {@render f('core/src/raw.rs')}.</li>
     <li><strong>Developing the sensor data.</strong> {@render f('core/src/decode.rs')} subtracts
-      the black level, applies the camera's white balance, demosaics (Malvar, He and Cutler for
-      the usual Bayer pattern; colour difference for X-Trans and others), rebuilds blown
+      the black level, applies the camera's white balance, demosaics (along edges for the
+      usual Bayer pattern; Markesteijn for X-Trans; colour difference for others), rebuilds blown
       highlights and converts the camera's colours to linear sRGB.</li>
     <li><strong>Reading the metadata.</strong> {@render f('core/src/exif.rs')} reads the EXIF,
       and {@render f('core/src/profile.rs')} works out what matters for developing: how much noise

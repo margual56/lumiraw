@@ -1979,7 +1979,10 @@ pub fn process(mut img: Image, settings: &Settings, args: ProcessArgs, report: &
     step(&mut progress, &mut mark);
     let mut out = apply_perceptual(&img, settings, &p, noise, args.sharpen_sigma, args.focus_sigma, args.render_scale, long_edge, &mut d, frozen,
                                report, args.stats_rect, range);
-    if let Some(v) = vouched.as_ref().filter(|v| !v.held.is_empty()) {
+    // Part of the tone mapping: with the shadows as they fell, a floor under those a
+    // frame saw is an outline round those none did.
+    let bounded = settings.on("tone_map");
+    if let Some(v) = vouched.as_ref().filter(|v| bounded && !v.held.is_empty()) {
         let (capped, lifted) = v.enforce(&mut out, range);
         report.add("bracket bounds", json!({"capped": capped, "lifted": lifted}));
     }

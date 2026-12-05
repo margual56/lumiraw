@@ -30,7 +30,7 @@ const MARGIN: usize = 16;
 
 /// Poisson–Gaussian noise: at a value `x` (0..1 of the sensor's range), the
 /// variance is `gain · x + floor`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Noise {
     pub gain: f32,
     pub floor: f32,
@@ -80,12 +80,16 @@ fn pack(cfa: &Plane, origin: (usize, usize), area: (usize, usize, usize, usize))
 /// The mosaic's noise, measured on itself: in small blocks of each packed
 /// channel, the spread of what a block's neighbours do not explain, against
 /// how bright it is. Texture only ever adds spread, so in each band of
-/// brightness the quietest blocks are the noise, and a line through those is
-/// the answer.
+/// brightness the quietest blocks are the noise, and the line under those is
+/// the answer. A band with nothing quiet in it lies over that line, and counts
+/// for less the further over it is.
 pub fn estimate_noise(packed: &[[f32; 4]], pw: usize, ph: usize) -> Noise {
     const BLOCK: usize = 8;
-    const BANDS: usize = 24;
-    let mut bands: Vec<Vec<f32>> = vec![Vec::new(); BANDS];
+    const BANDS: usize = 32;
+    // Even in its square root, as noise is: most of a dark frame is under a
+    // hundredth of the range.
+    const TOP: f32 = 0.9;
+    let mut bands: Vec<Vec<(f32, f32)>> = vec![Vec::new(); BANDS];
     for by in (1..ph.saturating_sub(BLOCK + 1)).step_by(BLOCK) {
         for bx in (1..pw.saturating_sub(BLOCK + 1)).step_by(BLOCK) {
             for c in 0..4 {
@@ -106,42 +110,61 @@ pub fn estimate_noise(packed: &[[f32; 4]], pw: usize, ph: usize) -> Noise {
                 let mean = (mean / n) as f32;
                 // A residual against four neighbours has 1 + 1/4 of the noise's variance.
                 let var = ((sq / n - (sum / n).powi(2)) / 1.25) as f32;
-                if mean > 0.002 && mean < 0.9 {
-                    let band = ((mean / 0.9) * BANDS as f32) as usize;
-                    bands[band.min(BANDS - 1)].push(var);
+                if mean > -0.01 && mean < TOP {
+                    let band = ((mean.max(0.0) / TOP).sqrt() * BANDS as f32) as usize;
+                    bands[band.min(BANDS - 1)].push((var, mean));
                 }
             }
         }
     }
-    // The lower quartile of each band, then a weighted straight line. Even
-    // pure noise measured on 64 photosites spreads, and its lower quartile
-    // sits at about 0.86 of the true variance (a chi-squared's, 63 degrees).
-    let points: Vec<(f32, f32, f32)> = bands.iter_mut().enumerate().filter(|(_, b)| b.len() >= 8)
-        .map(|(i, b)| {
-            b.sort_by(|x, y| x.partial_cmp(y).unwrap());
-            let low = b[b.len() / 4] / 0.86;
-            ((i as f32 + 0.5) / BANDS as f32 * 0.9, low, (b.len() as f32).sqrt())
-        })
-        .collect();
-    let floor_only = || Noise { gain: 1e-7, floor: points.first().map_or(1e-6, |p| p.1.max(1e-9)) };
-    if points.len() < 2 {
-        return floor_only();
+    // The lowest tenth of each band. Even pure noise measured on 64 photosites
+    // spreads, and its lowest tenth ends at about 0.76 of the true variance (a
+    // chi-squared's, 63 degrees).
+    let points: Vec<(f32, f32, f32)> = bands.iter_mut().filter(|b| b.len() >= 32).map(|b| {
+        b.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let quiet = &b[..b.len() / 5];
+        let mean = quiet.iter().map(|v| v.1.max(0.0)).sum::<f32>() / quiet.len() as f32;
+        (mean, (b[b.len() / 10].0 / 0.76).max(1e-9), (b.len() as f32).min(400.0))
+    }).collect();
+    line_under(&points)
+}
+
+/// The noise whose line lies under points of brightness, variance and weight.
+fn line_under(points: &[(f32, f32, f32)]) -> Noise {
+    // Start below every band: the smallest slope any of them allows.
+    let least = points.iter().filter(|p| p.0 > 0.0).map(|p| p.1 / p.0).fold(f32::MAX, f32::min);
+    let mut line = if least < f32::MAX { (least, 0.0) } else { (0.0, 1e-6) };
+    for _ in 0..20 {
+        let (mut sw, mut sx, mut sy, mut sxx, mut sxy) = (0f64, 0f64, 0f64, 0f64, 0f64);
+        for (x, y, n) in points {
+            // The error of a measured variance grows with it.
+            let over = (y / (1.2 * (line.0 * x + line.1))).max(1.0);
+            let w = (n / (y * y * over.powi(4))) as f64;
+            let (x, y) = (*x as f64, *y as f64);
+            sw += w;
+            sx += w * x;
+            sy += w * y;
+            sxx += w * x * x;
+            sxy += w * x * y;
+        }
+        let d = sw * sxx - sx * sx;
+        if sw <= 0.0 {
+            break;
+        }
+        let (mut gain, mut floor) = if d > 1e-9 * sw * sxx {
+            let gain = (sw * sxy - sx * sy) / d;
+            (gain, (sy - gain * sx) / sw)
+        } else {
+            (0.0, sy / sw)
+        };
+        if floor < 0.0 {
+            (gain, floor) = (sxy / sxx, 0.0);
+        } else if gain < 0.0 {
+            (gain, floor) = (0.0, sy / sw);
+        }
+        line = (gain as f32, floor as f32);
     }
-    let (mut sw, mut sx, mut sy, mut sxx, mut sxy) = (0f32, 0f32, 0f32, 0f32, 0f32);
-    for (x, y, w) in &points {
-        sw += w;
-        sx += w * x;
-        sy += w * y;
-        sxx += w * x * x;
-        sxy += w * x * y;
-    }
-    let d = sw * sxx - sx * sx;
-    if d.abs() < 1e-12 {
-        return floor_only();
-    }
-    let gain = (sw * sxy - sx * sy) / d;
-    let floor = (sy - gain * sx) / sw;
-    Noise { gain: gain.max(1e-7), floor: floor.max(1e-9) }
+    Noise { gain: line.0.max(1e-7), floor: line.1.max(1e-9) }
 }
 
 /// The k-sigma transform toward the anchor, as a scale and an offset on
@@ -275,6 +298,23 @@ mod tests {
         let got = estimate_noise(&packed, pw, ph);
         assert!((got.gain / truth.gain - 1.0).abs() < 0.25, "gain {got:?}");
         assert!(got.floor < 2e-5, "floor {got:?}");
+    }
+
+    /// And on one nearly all dark, whose few bright things are all texture: a line
+    /// through everything there takes the texture for noise.
+    #[test]
+    fn a_dark_frames_noise_is_not_its_lamps() {
+        let (pw, ph) = (600, 400);
+        let truth = Noise { gain: 5e-5, floor: 7e-8 };
+        let mut rng = Rng(11);
+        let packed: Vec<[f32; 4]> = (0..pw * ph).map(|i| {
+            let (x, y) = (i % pw, i / pw);
+            let lamp = x > 500 && (x / 3 + y / 3) % 2 == 0;
+            let clean = if lamp { 0.5 } else { 0.004 + 0.02 * x as f32 / pw as f32 };
+            std::array::from_fn(|_| clean + (truth.gain * clean + truth.floor).sqrt() * rng.normal())
+        }).collect();
+        let got = estimate_noise(&packed, pw, ph);
+        assert!((got.gain / truth.gain - 1.0).abs() < 0.3, "gain {got:?}");
     }
 
     /// The committed network reads, and is laid out for the tile size this

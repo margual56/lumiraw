@@ -194,16 +194,20 @@ function secondary() {
   return { w, h, pixels: new Uint8Array(memory.buffer, ptr, len).slice() };
 }
 
+/** In the module's own memory: to be copied before the next call into it. */
 function encodedBytes() {
   const ptr = wasm.ar_bytes_ptr();
   const len = wasm.ar_bytes_len();
-  return new Uint8Array(memory.buffer, ptr, len).slice();
+  return new Uint8Array(memory.buffer, ptr, len);
 }
 
 // Operations
 /** The open call for a photograph: with deep noise reduction on its mosaic,
  *  or without. */
 const opener = (deep) => (deep ? wasm.ar_open_denoised : wasm.ar_open);
+
+/** The call that adds a frame to a merge, likewise. */
+const adder = (deep) => (deep ? wasm.ar_merge_add_denoised : wasm.ar_merge_add);
 
 async function open({ name, buffer, deep = false }) {
   if (deep) await ensureModel('denoiser');
@@ -233,6 +237,7 @@ async function restorePhoto() {
     await replayStack(session.stacked);
   } else if (session.photo) {
     const bytes = new Uint8Array(session.photo.buffer);
+    session.photo.matched = false;
     withBytes(bytes, (p, n) =>
       withString(session.photo.name, (np, nl) => opener(session.photo.deep)(np, nl, p, n)));
   }
@@ -242,7 +247,7 @@ async function replayMerge() {
   wasm.ar_merge_reset();
   for (const frame of session.frames) {
     withBytes(new Uint8Array(frame.buffer), (p, n) =>
-      withString(frame.name, (np, nl) => wasm.ar_merge_add(np, nl, p, n)));
+      withString(frame.name, (np, nl) => adder(frame.deep)(np, nl, p, n)));
   }
   if (session.merged) {
     wasm.ar_merge_finish(session.merged.align ? 1 : 0, session.merged.deghost ?? -1);
@@ -376,6 +381,11 @@ function captured({ buffer }) {
 }
 
 async function compare({ settings, size, proof = '' }) {
+  // Once a photograph, and not on opening it: the camera's picture is slow to read.
+  if (session.photo && !session.photo.matched) {
+    withBytes(new Uint8Array(session.photo.buffer), (p, n) => wasm.ar_match_camera(p, n));
+    session.photo.matched = true;
+  }
   const rc = settingsPointer(settings, (sp, sl) => withString(proof, (pp, pl) =>
     wasm.ar_compare(sp, sl, size ?? 1300, pp, pl)));
   const info = readJson();
@@ -505,7 +515,7 @@ async function exportImage({ settings, format, quality, max_size, original_name,
     // not be saved under a .webp name.
     if (blob.type !== 'image/webp') throw new Error('this browser cannot encode WebP');
     if (info.exif) {
-      blob = await withExif(blob, encodedBytes(), w, h);
+      blob = await withExif(blob, encodedBytes().slice(), w, h);
     }
   } else {
     blob = new Blob([encodedBytes()], { type: info.mime });
@@ -514,14 +524,15 @@ async function exportImage({ settings, format, quality, max_size, original_name,
   return { blob, filename: `${stem}.${info.ext ?? 'webp'}`, captured: info.captured ?? null };
 }
 
-async function mergeAdd({ name, buffer }) {
+async function mergeAdd({ name, buffer, deep = false }) {
+  if (deep) await ensureModel('denoiser');
   const bytes = new Uint8Array(buffer);
   const ptr = copyIn(bytes);
-  const rc = withString(name, (np, nl) => wasm.ar_merge_add(np, nl, ptr, bytes.length));
+  const rc = withString(name, (np, nl) => adder(deep)(np, nl, ptr, bytes.length));
   wasm.ar_free(ptr, bytes.length);
   const info = readJson();
   if (rc !== 0) fail(info);
-  session.frames.push({ name, buffer });
+  session.frames.push({ name, buffer, deep });
   return info;
 }
 
@@ -553,6 +564,13 @@ async function mergeFinish({ align, deghost }) {
   session.stacked = null;
   session.photo = null;
   return ensureLenses(info);
+}
+
+/** The merge being developed, as a DNG. */
+function mergeDng() {
+  const rc = withString(stamp(), (np, nl) => wasm.ar_merge_dng(np, nl));
+  if (rc !== 0) fail(readJson());
+  return { blob: new Blob([encodedBytes()], { type: 'image/x-adobe-dng' }) };
 }
 
 /** How a file says it was taken, from its first bytes, for a list of frames. */
@@ -602,7 +620,7 @@ const HANDLERS = { open, render, renderHdr, region, regionHdr, releaseRegion, th
                    compare, looks, curves, match, skin, mask,
                    lutLoad, lutClear, profile, profileLoad, profileClear,
                    export: exportImage,
-                   mergeAdd, mergeRemove, mergeReset, mergeFinish, mergeCheck,
+                   mergeAdd, mergeRemove, mergeReset, mergeFinish, mergeCheck, mergeDng,
                    exposure, stackBegin, stackAdd, stackReset, stackFinish };
 
 async function handle({ type, id, ...rest }) {

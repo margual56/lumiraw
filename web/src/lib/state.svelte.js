@@ -18,8 +18,7 @@ export const blankWheels = () => ({ shadows: wheel(), midtones: wheel(), highlig
                                     global: wheel(), balance: 0, blending: 0.5 });
 
 export const defaultSettings = () => ({
-  framing: { angle: 0, perspective_v: 0, perspective_h: 0, crop: null, auto_fit: true,
-             within: null },   // the part of a merge every frame covers
+  framing: { angle: 0, perspective_v: 0, perspective_h: 0, crop: null, auto_fit: true },
   exposure_rect: null,
   exposure_bias: 0,
   shadows: 0,
@@ -206,7 +205,7 @@ export const canCmyk = () => cmykOk;
 // A merged bracket is shot for its range, so it is written in HDR unless the
 // photographer says otherwise; that choice is kept apart from the one for
 // single photographs.
-const spaceFor = $derived(app.info?.merge ? 'mergeSpace' : 'space');
+const spaceFor = $derived(app.info?.bracket ? 'mergeSpace' : 'space');
 export const setSpace = (space) => { app.colour[spaceFor] = space; };
 const space = $derived.by(() => {
   const chosen = app.colour[spaceFor];

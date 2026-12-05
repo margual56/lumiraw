@@ -195,6 +195,24 @@ impl Photo {
         Ok((bytes, report, toggles))
     }
 
+    /// Keep an edit within the part of a merge that every frame covers.
+    pub fn fit(&self, edit: &mut Edit) {
+        edit.framing.within = edit.framing.within.or(self.dev.meta.covered);
+    }
+
+    /// A merged frame as a DNG, undeveloped.
+    pub fn dng(&self, modified: Option<&str>) -> Vec<u8> {
+        self.dev.dng(modified)
+    }
+
+    /// Show `before` as bright as the picture the camera embedded in the file, if it
+    /// did; some take most of a second to read.
+    pub fn match_camera(&mut self, bytes: &[u8]) {
+        if let Ok(preview) = lumiraw_core::decode::thumbnail(bytes, 200, 120) {
+            self.dev.match_camera(&preview);
+        }
+    }
+
     /// The same photograph with every automatic correction switched off (the
     /// photographer's own choices kept), for a before/after comparison.
     pub fn before(&mut self, edit: &Edit, size: Size) -> Image {
@@ -204,6 +222,8 @@ impl Photo {
     /// Develop at export size and encode.
     pub fn export(&mut self, edit: &Edit, export: &Export, mut progress: Progress)
                   -> Result<Exported, String> {
+        let long_edge = export.long_edge.map(|e| self.dev.edge_for(edit, e));
+        let export = &Export { long_edge, ..export.clone() };
         let modified = export.modified.as_deref().filter(|s| !s.is_empty());
         // Refused before the development, not after it.
         match export.space {

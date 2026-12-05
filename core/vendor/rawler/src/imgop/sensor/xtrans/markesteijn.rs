@@ -9,7 +9,6 @@
 
 use multiversion::multiversion;
 use rayon::prelude::*;
-use std::time::Instant;
 
 use crate::{
   CFA,
@@ -77,20 +76,17 @@ impl Demosaic<f32, 3> for XTransMarkesteijnDemosaic {
     if !cfa.is_rgb() {
       panic!("CFA pattern '{}' is not a RGB pattern, can not demosaic with Markesteijn", cfa);
     }
-    // Measure time
-    let now = Instant::now();
     let input = pixels.crop(roi);
 
     // The ROI changes the pattern if not perfectly aligned on the origin pattern
     let cfa_roi = cfa.shift(roi.p.x, roi.p.y);
 
     let result = demosaic_impl(&input.data, roi.width(), roi.height(), &cfa_roi, self.passes);
-    log::debug!("X-Trans Markesteijn ({}-pass) debayer time: {:.5}s", self.passes, now.elapsed().as_secs_f32());
     result
   }
 }
 
-const TS: usize = 64; // Tile size
+const TS: usize = 128; // Tile size
 
 fn demosaic_impl(input: &[f32], width: usize, height: usize, cfa: &CFA, passes: usize) -> Color2D<f32, 3> {
   let mut output = Color2D::<f32, 3>::new(width, height);

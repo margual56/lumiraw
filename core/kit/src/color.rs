@@ -2,6 +2,7 @@
 //! whose conversions take and give *linear* sRGB.
 
 use crate::image::{Image, Plane};
+use rayon::prelude::*;
 use crate::math::cbrt;
 use crate::matrix::Mat3;
 
@@ -117,12 +118,8 @@ impl Lab {
     /// Linear sRGB to Oklab, pixel by pixel.
     pub fn from_rgb(img: &Image) -> Lab {
         let mut lab = Lab::new(img.w, img.h);
-        for (i, px) in img.px().iter().enumerate() {
-            let (l, a, b) = rgb_to_oklab_px(px[0], px[1], px[2]);
-            lab.l.d[i] = l;
-            lab.a.d[i] = a;
-            lab.b.d[i] = b;
-        }
+        lab.l.d.par_iter_mut().zip(&mut lab.a.d).zip(&mut lab.b.d).zip(img.px())
+            .for_each(|(((l, a), b), px)| (*l, *a, *b) = rgb_to_oklab_px(px[0], px[1], px[2]));
         lab
     }
 }
@@ -130,9 +127,7 @@ impl Lab {
 /// Rec.709 luminance of linear RGB.
 pub fn luminance(img: &Image) -> Plane {
     let mut p = Plane::new(img.w, img.h);
-    for (y, px) in p.d.iter_mut().zip(img.px()) {
-        *y = luminance_px(px);
-    }
+    p.d.par_iter_mut().zip(img.px()).for_each(|(y, px)| *y = luminance_px(px));
     p
 }
 
@@ -334,13 +329,13 @@ pub fn to_gamut_in(range: Range, lightness: &Plane, a: &Plane, b: &Plane) -> Ima
 /// back to sRGB's.
 #[inline(always)]
 fn map_gamut(range: Range, lightness: &Plane, a: &Plane, b: &Plane,
-             to_bounded: impl Fn(f32, f32, f32) -> (f32, f32, f32),
-             to_srgb: impl Fn([f32; 3]) -> [f32; 3]) -> Image {
+             to_bounded: impl Fn(f32, f32, f32) -> (f32, f32, f32) + Sync,
+             to_srgb: impl Fn([f32; 3]) -> [f32; 3] + Sync) -> Image {
     let mut out = Image::new(lightness.w, lightness.h);
     let (peak, top_lightness) = (range.peak(), range.top_lightness());
     let top = peak * 1.001;
     let fits = |r: f32, g: f32, bl: f32| r.min(g).min(bl) >= -0.001 && r.max(g).max(bl) <= top;
-    for i in 0..lightness.d.len() {
+    out.px_mut().par_iter_mut().enumerate().for_each(|(i, px)| {
         let l = lightness.d[i].clamp(0.0, top_lightness);
         let (aa, bb) = (a.d[i], b.d[i]);
         let (mut r, mut g, mut bl) = to_bounded(l, aa, bb);
@@ -383,7 +378,7 @@ fn map_gamut(range: Range, lightness: &Plane, a: &Plane, b: &Plane,
                 }
             }
         }
-        out.px_mut()[i] = to_srgb([r.clamp(0.0, peak), g.clamp(0.0, peak), bl.clamp(0.0, peak)]);
-    }
+        *px = to_srgb([r.clamp(0.0, peak), g.clamp(0.0, peak), bl.clamp(0.0, peak)]);
+    });
     out
 }

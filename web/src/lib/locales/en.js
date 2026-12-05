@@ -347,6 +347,7 @@ export default {
   'roll.marked': 'Marked',
   'edits.save': 'Save edits to a file',
   'edits.save.why': 'Every photo\'s adjustments and marks, in a file to keep next to the raws. Drop it in with them to pick up where you left off.',
+  'edits.alone': 'Drop the edits file together with its raws.',
   'edits.load': 'Load edits',
   'edits.keeping': 'Saving to {name}',
   'edits.failed': 'Could not write to {name}',

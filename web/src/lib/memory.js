@@ -21,10 +21,20 @@ export function recall(key) {
   return (key && load()[key]?.settings) || null;
 }
 
+/** Every file's remembered settings at once, by key: one read for many files. */
+export function recallAll() {
+  return Object.fromEntries(Object.entries(load()).map(([k, v]) => [k, v.settings]));
+}
+
 export function remember(key, settings) {
-  if (!key) return;
+  rememberMany([[key, settings]]);
+}
+
+/** Several files' settings, as [key, settings] pairs, in one write. */
+export function rememberMany(entries) {
   const all = load();
-  all[key] = { settings, at: Date.now() };
+  const at = Date.now();
+  for (const [key, settings] of entries) if (key) all[key] = { settings, at };
   const keys = Object.keys(all);
   if (keys.length > LIMIT) {
     keys.sort((a, b) => all[a].at - all[b].at)

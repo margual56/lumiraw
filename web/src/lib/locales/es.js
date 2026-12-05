@@ -346,6 +346,7 @@ export default {
   'roll.marked': 'Marcada',
   'edits.save': 'Guardar ajustes en un archivo',
   'edits.save.why': 'Los ajustes y las marcas de cada foto, en un archivo para dejar junto a los raw. Arrástralo con ellos para seguir donde lo dejaste.',
+  'edits.alone': 'Arrastra el archivo de ajustes junto con sus raw.',
   'edits.load': 'Cargar ajustes',
   'edits.keeping': 'Guardando en {name}',
   'edits.failed': 'No se ha podido escribir en {name}',

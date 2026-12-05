@@ -9,7 +9,7 @@ import { errorText, isRaw } from './format.js';
 import { zip } from './zip.js';
 import { stamp } from './wasm/stamp.js';
 import { NAME } from './brand.js';
-import { edits, isEditsFile, readEdits, rememberEdits, applyEdits, dropEditsFile } from './edits.svelte.js';
+import { isEditsFile, readEdits, rememberEdits, applyEdits, applyMarks, dropEditsFile } from './edits.svelte.js';
 
 let keys = 0;
 
@@ -46,41 +46,40 @@ export async function pickMany(files) {
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
   const editsFile = [...files].find(isEditsFile);
   if (!raws.length) {
+    if (editsFile) app.message = t('edits.alone');
     // A single non-raw goes through anyway, so the decoder can say what it is.
-    if (files.length === 1) return openFile(files[0], { roll: [files[0]] });
-    app.message = t('roll.none');
+    else if (files.length === 1) return openFile(files[0], { roll: [files[0]] });
+    else app.message = t('roll.none');
     return;
   }
-  let photos = null;
-  if (editsFile) {
-    try {
-      photos = await readEdits(editsFile);
-      rememberEdits(raws, photos);
-    } catch {
-      photos = null;
-    }
-  }
+  const photos = editsFile && await readEditsOrSay(editsFile);
+  // Into this browser's memory before the roll opens, so its first photograph
+  // opens edited, as any remembered file does.
+  const found = photos ? rememberEdits(raws, photos) : null;
   const skipped = files.length - raws.length - (editsFile ? 1 : 0);
+  const said = app.message;
   await openFile(raws[0], { roll: raws });
   if (!app.id) return;
-  if (photos) {
-    const { count } = applyEdits(photos);
-    edits.note = t('edits.loaded', { count, total: raws.length });
+  if (found) {
+    applyMarks(found);
+    app.message = t('edits.loaded', { count: found.filter(Boolean).length, total: raws.length });
   } else if (editsFile) {
-    edits.note = t('edits.unreadable', { name: editsFile.name, app: NAME });
+    app.message = said;
   }
   if (skipped > 0) app.message = t('roll.skipped', { count: skipped });
 }
 
+/** An edits file's photographs, or null, having said why. */
+async function readEditsOrSay(file) {
+  const photos = await readEdits(file);
+  if (!photos) app.message = t('edits.unreadable', { name: file.name, app: NAME });
+  return photos;
+}
+
 /** Put the edits an edits file kept onto the open roll. */
 export async function loadEdits(file) {
-  let photos;
-  try {
-    photos = await readEdits(file);
-  } catch {
-    edits.note = t('edits.unreadable', { name: file.name, app: NAME });
-    return;
-  }
+  const photos = await readEditsOrSay(file);
+  if (!photos) return;
   const { count, current } = applyEdits(photos);
   if (current) {
     // One step in the history, so it can be undone like any other.
@@ -88,7 +87,7 @@ export async function loadEdits(file) {
     app.settings = { ...current, deep_denoise: !!app.settings.deep_denoise };
     if (deep !== !!app.settings.deep_denoise) await setDeepDenoise(deep);
   }
-  edits.note = t('edits.loaded', { count, total: app.roll.length });
+  app.message = t('edits.loaded', { count, total: app.roll.length });
 }
 
 function newRoll(files) {
@@ -194,10 +193,10 @@ export function openAt(index) {
 
 /** The photograph marked for export before (-1) or after (1) the open one, or -1. */
 export function markedFrom(direction) {
-  const marked = app.roll.flatMap((item, i) => (item.keep ? [i] : []));
-  const found = direction < 0 ? marked.findLast((i) => i < app.rollAt)
-    : marked.find((i) => i > app.rollAt);
-  return found ?? -1;
+  for (let i = app.rollAt + direction; i >= 0 && i < app.roll.length; i += direction) {
+    if (app.roll[i].keep) return i;
+  }
+  return -1;
 }
 
 /** Thumbnails, one after another, behind whatever else the worker is doing.

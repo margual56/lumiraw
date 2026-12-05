@@ -1,5 +1,6 @@
 //! Combining a bracket of exposures into one frame that holds all of them.
 
+use rayon::prelude::*;
 use crate::decode::{self, Meta};
 use kit::Image;
 
@@ -574,10 +575,14 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
                 *seen |= *v < AGREE_ASIDE;
             }
         }
-        for y in 0..h {
+        // Row by row in parallel; each pixel still takes the frames in turn.
+        let rows = sum.par_chunks_exact_mut(w * 3).zip(weight.par_chunks_exact_mut(w * 3))
+            .zip(fallback.par_chunks_exact_mut(w * 3))
+            .zip(fallback_score.par_chunks_exact_mut(w));
+        rows.enumerate().for_each(|(y, (((sum, weight), fallback), fallback_score))| {
             for x in 0..w {
                 let Some((sx, sy)) = warp.source(x, y, w, h) else { continue };
-                let dst = (y * w + x) * 3;
+                let dst = x * 3;
                 let px = src_px[sy * w + sx];
                 let level = px[0].max(px[1]).max(px[2]);
                 let agree = agreed_at(&agrees, x, y);
@@ -602,14 +607,14 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
                 let full = frame.fullness(sy * w + sx, px);
                 let score = -(level - 0.35).abs() - if full >= CEILING { full } else { 0.0 }
                     - GHOST_LAST * (1.0 - agree);
-                if score > fallback_score[y * w + x] {
-                    fallback_score[y * w + x] = score;
+                if score > fallback_score[x] {
+                    fallback_score[x] = score;
                     for c in 0..3 {
                         fallback[dst + c] = px[c] * scale[j];
                     }
                 }
             }
-        }
+        });
         if scale[j] >= SAME_EXPOSURE * dimmest || j == reference {
             last_to_clip.push((j, agrees.map(|a| a.d.iter().map(|v| *v >= AGREE_ASIDE).collect())));
         }
@@ -617,36 +622,36 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
     drop(capped);
 
     let mut out = Image::new(w, h);
-    let mut uncovered = 0usize;
-    for i in 0..n {
+    let uncovered: usize = out.px_mut().par_iter_mut().enumerate().map(|(i, out)| {
         // A pixel can be short of one channel and not the others.
         let mut short = false;
         for c in 0..3 {
             if weight[i * 3 + c] > 1e-4 {
-                out.d[i * 3 + c] = sum[i * 3 + c] / weight[i * 3 + c];
+                out[c] = sum[i * 3 + c] / weight[i * 3 + c];
             } else {
-                out.d[i * 3 + c] = fallback[i * 3 + c];
+                out[c] = fallback[i * 3 + c];
                 short = true;
             }
         }
-        if short {
-            uncovered += 1;
-            // All that is known about a channel with no usable reading is that
-            // it was at least as bright as its ceiling, which is where the
-            // fallback left it.
-            let measured = (0..3)
-                .filter(|c| weight[i * 3 + c] > 1e-4)
-                .map(|c| out.d[i * 3 + c])
-                .fold(0.0f32, f32::max);
-            for c in 0..3 {
-                if weight[i * 3 + c] <= 1e-4 {
-                    out.d[i * 3 + c] = out.d[i * 3 + c].max(measured);
-                }
+        if !short {
+            return 0;
+        }
+        // All that is known about a channel with no usable reading is that it
+        // was at least as bright as its ceiling, which is where the fallback
+        // left it.
+        let measured = (0..3)
+            .filter(|c| weight[i * 3 + c] > 1e-4)
+            .map(|c| out[c])
+            .fold(0.0f32, f32::max);
+        for c in 0..3 {
+            if weight[i * 3 + c] <= 1e-4 {
+                out[c] = out[c].max(measured);
             }
         }
-    }
+        1
+    }).sum();
     let (half_w, half_h) = ((w / 2).max(1), (h / 2).max(1));
-    for (i, px) in out.px_mut().iter_mut().enumerate() {
+    out.px_mut().par_iter_mut().enumerate().for_each(|(i, px)| {
         let (x, y) = (i % w, i / w);
         let floor = last_to_clip.iter().filter_map(|(j, agrees)| {
             let frame = &frames[*j];
@@ -665,7 +670,7 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
         if floor > 0.0 {
             *px = px.map(|v| v.max(floor));
         }
-    }
+    });
     drop(last_to_clip);
     notes.uncovered = uncovered as f32 / n as f32;
 
@@ -719,9 +724,7 @@ pub fn merge(frames: &[Frame], options: Options) -> Result<(Image, Notes), Strin
     let darkest = scale.iter().cloned().fold(1.0f32, f32::max);
     if darkest > 1.0 {
         let to_darkest = 1.0 / darkest;
-        for v in out.d.iter_mut() {
-            *v *= to_darkest;
-        }
+        out.scale(to_darkest);
     }
     notes.units_stops = darkest.log2();
     Ok((out, notes))
@@ -744,24 +747,29 @@ pub fn merged_meta(frames: &[Frame], notes: &Notes) -> Meta {
 }
 
 /// Walk the pixels the reference frame is entitled to arbitrate.
+/// `look` gets the pixel of `out`, its x and y, the reference's level and its
+/// reading in the reference's light, and returns a count; the counts are summed.
 fn visit(frames: &[Frame], shifts: &[(i32, i32)], reference: usize, scale: &[f32],
-         w: usize, h: usize, mut look: impl FnMut(usize, f32, [f32; 3])) {
+         out: &mut Image, look: impl Fn(&mut [f32; 3], usize, usize, f32, [f32; 3]) -> usize + Sync)
+         -> usize {
+    let (w, h) = (out.w, out.h);
     let (dx, dy) = shifts[reference];
     let s = scale[reference];
-    for y in 0..h {
+    let linear = &frames[reference].linear;
+    out.px_mut().par_chunks_exact_mut(w).enumerate().map(|(y, row)| {
         let sy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
-        for x in 0..w {
+        let mut counted = 0;
+        for (x, out) in row.iter_mut().enumerate() {
             let sx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
-            let src = (sy * w + sx) * 3;
-            let px = [frames[reference].linear.d[src], frames[reference].linear.d[src + 1],
-                      frames[reference].linear.d[src + 2]];
+            let px = linear.px()[sy * w + sx];
             let level = px[0].max(px[1]).max(px[2]);
             if !arbitrable_at(level, frames[reference].fullness(sy * w + sx, px)) {
                 continue;
             }
-            look((y * w + x) * 3, level, [px[0] * s, px[1] * s, px[2] * s]);
+            counted += look(out, x, y, level, px.map(|v| v * s));
         }
-    }
+        counted
+    }).sum()
 }
 
 /// How much of a side may be uncovered before it is worth cropping, and the most
@@ -848,19 +856,20 @@ fn agree_radius(w: usize) -> usize {
 fn capped_light(frame: &Frame, scale: f32, cap: f32) -> kit::Plane {
     let img = &frame.linear;
     let mut light = kit::Plane::new((img.w / 2).max(1), (img.h / 2).max(1));
-    for y in 0..light.h {
-        for x in 0..light.w {
+    let lw = light.w;
+    light.d.par_chunks_exact_mut(lw).enumerate().for_each(|(y, row)| {
+        for (x, v) in row.iter_mut().enumerate() {
             for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                 let at = (2 * y + dy).min(img.h - 1) * img.w + (2 * x + dx).min(img.w - 1);
                 let px = img.px()[at];
-                light.d[y * light.w + x] += 0.25 * if frame.fullness(at, px) >= TRUSTED_HIGH {
+                *v += 0.25 * if frame.fullness(at, px) >= TRUSTED_HIGH {
                     cap
                 } else {
                     (px[0].max(px[1]).max(px[2]).max(0.0) * scale).min(cap)
                 };
             }
         }
-    }
+    });
     kit::box_blur(&light, agree_radius(light.w))
 }
 
@@ -880,25 +889,26 @@ fn agreement(reference: &Frame, other: &Frame, warp: &Warp, scale: f32,
     let theirs = capped_light(other, scale, cap);
     let mut out = kit::Plane::new(mine.w, mine.h);
     let noise = NOISE_FLOOR * scale.clamp(AGREE_LEAST, 1.0);
-    for y in 0..out.h {
-        for x in 0..out.w {
-            let i = y * out.w + x;
+    let (ow, oh) = (out.w, out.h);
+    out.d.par_chunks_exact_mut(ow).enumerate().for_each(|(y, row)| {
+        for (x, v) in row.iter_mut().enumerate() {
+            let i = y * ow + x;
             let Some((sx, sy)) = warp.source((2 * x).min(w - 1), (2 * y).min(h - 1), w, h) else {
                 // Not in the frame, which is not looking at something else.
-                out.d[i] = 1.0;
+                *v = 1.0;
                 continue;
             };
-            let k = (sy / 2).min(out.h - 1) * out.w + (sx / 2).min(out.w - 1);
+            let k = (sy / 2).min(oh - 1) * ow + (sx / 2).min(ow - 1);
             let (a, b) = (theirs.d[k] + noise, mine.d[i] + noise);
             // Most agree by far, which needs no logarithm to tell.
             if a < 1.41 * b && b < 1.41 * a {
-                out.d[i] = 1.0;
+                *v = 1.0;
                 continue;
             }
             let odds = (a.log2() - b.log2()).abs();
-            out.d[i] = 1.0 - kit::smoothstep(AGREE_EV.0, AGREE_EV.1, odds);
+            *v = 1.0 - kit::smoothstep(AGREE_EV.0, AGREE_EV.1, odds);
         }
-    }
+    });
     drop(theirs);
     // Handed over gradually, rather than along the edge of a patch.
     kit::box_blur(&out, agree_radius(out.w))
@@ -935,15 +945,14 @@ impl Moved {
     fn measure(&self, out: &mut Image, frames: &[Frame], scale: &[f32], shifts: &[(i32, i32)],
                reference: usize, k: f32, sigmas: f32, replace: bool) -> f32 {
         let (w, h) = (out.w, out.h);
-        let mut more = 0usize;
-        visit(frames, shifts, reference, scale, w, h, |dst, level, mine| {
-            let theirs = [out.d[dst], out.d[dst + 1], out.d[dst + 2]];
-            if disagreement(mine, theirs) > ghost_tolerance(level, k, sigmas) {
-                more += usize::from(!self.at(dst / 3 % w, dst / 3 / w));
-                if replace {
-                    out.d[dst..dst + 3].copy_from_slice(&mine);
-                }
+        let more = visit(frames, shifts, reference, scale, out, |px, x, y, level, mine| {
+            if disagreement(mine, *px) <= ghost_tolerance(level, k, sigmas) {
+                return 0;
             }
+            if replace {
+                *px = mine;
+            }
+            usize::from(!self.at(x, y))
         });
         self.set_aside() + more as f32 / (w * h) as f32
     }
@@ -1130,15 +1139,15 @@ fn light_pyramid(img: &Image, scale: f32, lo: f32, hi: f32) -> LightPyramid {
     let mut base = kit::Plane::new(w, h);
     let (llo, lhi) = (lo.max(1e-9).log2(), hi.max(lo * 1.01).log2());
     let px = img.px();
-    for y in 0..h {
-        for x in 0..w {
+    base.d.par_chunks_exact_mut(w.max(1)).enumerate().for_each(|(y, row)| {
+        for (x, v) in row.iter_mut().enumerate() {
             let mut sum = 0.0;
             for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                 sum += kit::luminance_px(&px[(2 * y + dy) * img.w + 2 * x + dx]);
             }
-            base.d[y * w + x] = (sum * 0.25 * scale).max(1e-9).log2().clamp(llo, lhi);
+            *v = (sum * 0.25 * scale).max(1e-9).log2().clamp(llo, lhi);
         }
-    }
+    });
     let mut levels = vec![base];
     loop {
         let last = levels.last().unwrap();
@@ -1177,16 +1186,17 @@ fn difference(a: &kit::Plane, b: &kit::Plane, (dx, dy): (i32, i32),
 /// difference of all it tried.
 fn search(a: &kit::Plane, b: &kit::Plane, around: (i32, i32), r: (i32, i32),
           rect: (usize, usize, usize, usize)) -> Option<((i32, i32), f32, f32)> {
+    let tried: Vec<((i32, i32), Option<f32>)> = (-r.1..=r.1).into_par_iter()
+        .flat_map_iter(|dy| (-r.0..=r.0).map(move |dx| (around.0 + dx, around.1 + dy)))
+        .map(|c| (c, difference(a, b, c, rect)))
+        .collect();
     let mut best: Option<((i32, i32), f32)> = None;
     let mut all = Vec::new();
-    for dy in -r.1..=r.1 {
-        for dx in -r.0..=r.0 {
-            let c = (around.0 + dx, around.1 + dy);
-            let Some(d) = difference(a, b, c, rect) else { continue };
-            all.push(d);
-            if best.is_none_or(|(_, bd)| d < bd) {
-                best = Some((c, d));
-            }
+    for (c, d) in tried {
+        let Some(d) = d else { continue };
+        all.push(d);
+        if best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((c, d));
         }
     }
     let (at, d) = best?;

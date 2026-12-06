@@ -7,6 +7,7 @@
 //! a plane, a cylinder or a sphere (Brown and Lowe, "Automatic Panoramic Image
 //! Stitching using Invariant Features", 2007).
 
+use rayon::prelude::*;
 use crate::geometry::Rect;
 use crate::lensdb::Database;
 use crate::merge::{Finding, Frame};
@@ -757,10 +758,11 @@ fn lay(placed: &[Placed], canvas: &Canvas) -> (Image, Vec<bool>, (usize, usize))
     let (cols, rows) = (canvas.w.div_ceil(cell), canvas.h.div_ceil(cell));
     let fields = fields(placed, canvas, cell, (cols + 1, rows + 1));
     let mut out = Image::new(canvas.w, canvas.h);
-    let mut seen = vec![true; cols * rows];
     let columns: Vec<_> = (0..canvas.w).map(|x| canvas.column(x as f64 + 0.5)).collect();
-    for y in 0..canvas.h {
+    // Rows in parallel; each lists the cells it found nothing for.
+    let empty: Vec<Vec<usize>> = out.d.par_chunks_exact_mut(canvas.w * 3).enumerate().map(|(y, line)| {
         let row = canvas.row(y as f64 + 0.5);
+        let mut empty = Vec::new();
         // The frames that might be in a run of pixels are looked for once a cell.
         let mut near: Vec<usize> = Vec::new();
         for x in 0..canvas.w {
@@ -785,7 +787,10 @@ fn lay(placed: &[Placed], canvas: &Canvas) -> (Image, Vec<bool>, (usize, usize))
                 }
             }
             if first.0 <= 0.0 {
-                seen[(y / cell) * cols + x / cell] = false;
+                let at = (y / cell) * cols + x / cell;
+                if empty.last() != Some(&at) {
+                    empty.push(at);
+                }
                 continue;
             }
             let read = |(_, i, (u, v)): (f32, usize, (f32, f32))| {
@@ -801,8 +806,13 @@ fn lay(placed: &[Placed], canvas: &Canvas) -> (Image, Vec<bool>, (usize, usize))
                 let t = 0.5 + 0.5 * kit::smoothstep(0.0, SEAM, apart);
                 px = std::array::from_fn(|c| t * px[c] + (1.0 - t) * other[c]);
             }
-            out.px_mut()[y * canvas.w + x] = px;
+            line[x * 3..x * 3 + 3].copy_from_slice(&px);
         }
+        empty
+    }).collect();
+    let mut seen = vec![true; cols * rows];
+    for cell in empty.into_iter().flatten() {
+        seen[cell] = false;
     }
     (out, seen, (cols, rows))
 }

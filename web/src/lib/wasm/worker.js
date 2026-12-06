@@ -20,10 +20,12 @@ const session = {
 
 import { stamp } from './stamp.js';
 import { withExif } from './webp.js';
+import { threadImports } from './wasi.js';
 
 // Imported rather than fetched from a fixed path so the bundler fingerprints
 // them.
 import wasmUrl from './darkroom.wasm?url';
+import threadedUrl from './darkroom-threads.wasm?url';
 import databaseUrl from './lensfun.json?url';
 import camerasUrl from './lenses/cameras.json?url';
 
@@ -62,10 +64,65 @@ const decoder = new TextDecoder();
 const TRANSFER = Symbol('transfer');
 const encoder = new TextEncoder();
 
+// With the page cross-origin isolated, memory can be shared, and the module
+// built with threads spreads its work over up to this many of them (see
+// core/darkroom's `ar_threads`). Otherwise the one without does it all here.
+const THREADED = self.crossOriginIsolated === true && typeof SharedArrayBuffer === 'function';
+const THREADS = Math.min(navigator.hardwareConcurrency || 4, 8);
+// Pages to start the shared memory with: more than the module's own data
+// needs, since an imported memory has to start at least that big.
+const FIRST_PAGES = 256;
+const LAST_PAGES = 65536;
+
+/** The threads' workers, so a module started again can let the old ones go. */
+let threads = [];
+
+/** A copy of the module's bytes from `ptr`. Copied because the next call
+ *  into it may grow (and so move) its memory, and because decoding text and
+ *  making blobs refuse memory that is shared. */
+function bytesAt(ptr, len) {
+  return new Uint8Array(memory.buffer, ptr, len).slice();
+}
+
 /** wasm calls back into here at every stage boundary. */
 function hostProgress(fraction, ptr, len) {
-  const code = decoder.decode(new Uint8Array(memory.buffer, ptr, len));
+  const code = decoder.decode(bytesAt(ptr, len));
   if (current !== null) postMessage({ type: 'progress', id: current, fraction, code });
+}
+
+/** The module asks for a thread: a worker on the same module and memory. */
+function spawn(module, arg, started) {
+  const tid = threads.length + 1;
+  const worker = new Worker(new URL('./thread.js', import.meta.url), { type: 'module' });
+  started.push(new Promise((resolve, reject) => {
+    worker.onmessage = resolve;
+    worker.onerror = (event) => reject(new Error(event.message || 'a pipeline thread failed'));
+  }));
+  worker.postMessage({ module, memory, tid, arg });
+  threads.push(worker);
+  return tid;
+}
+
+/** The module and its instance: with threads, on memory shared with them. */
+async function start() {
+  for (const worker of threads) worker.terminate();
+  threads = [];
+  if (!THREADED) {
+    const made = await compile(wasmUrl, { env: { host_progress: hostProgress } });
+    memory = made.instance.exports.memory;
+    return made;
+  }
+  memory = new WebAssembly.Memory({ initial: FIRST_PAGES, maximum: LAST_PAGES, shared: true });
+  const started = [];
+  let module = null;
+  const made = await compile(threadedUrl,
+    threadImports(memory, hostProgress, (arg) => spawn(module, arg, started)));
+  module = made.module;
+  made.instance.exports._initialize();
+  // Every thread is asked for, and has started, before any work can wait on one.
+  made.instance.exports.ar_threads(THREADS);
+  await Promise.all(started);
+  return made;
 }
 
 /** Streaming compilation needs the server to say `application/wasm`; not every
@@ -86,11 +143,10 @@ const fetchBytes = (url) => fetch(url).then((r) => {
 
 async function init() {
   const [module, cameras] = await Promise.all([
-    compile(wasmUrl, { env: { host_progress: hostProgress } }),
+    start(),
     fetchBytes(camerasUrl).catch(() => null),
   ]);
   wasm = module.instance.exports;
-  memory = wasm.memory;
   wasm.ar_version();
   const { version } = readJson();
   // The database as far as this session had got with it: a module started
@@ -156,7 +212,7 @@ function readJson() {
   const ptr = wasm.ar_json_ptr();
   const len = wasm.ar_json_len();
   if (!len) return {};
-  return JSON.parse(decoder.decode(new Uint8Array(memory.buffer, ptr, len)));
+  return JSON.parse(decoder.decode(bytesAt(ptr, len)));
 }
 
 function fail(info) {
@@ -182,8 +238,7 @@ function primary() {
   const h = wasm.ar_height();
   const ptr = wasm.ar_pixels_ptr();
   const len = wasm.ar_pixels_len();
-  // Copy out: the next call into wasm may grow (and therefore move) memory.
-  return { w, h, pixels: new Uint8Array(memory.buffer, ptr, len).slice() };
+  return { w, h, pixels: bytesAt(ptr, len) };
 }
 
 function secondary() {
@@ -191,14 +246,12 @@ function secondary() {
   const h = wasm.ar_height_b();
   const ptr = wasm.ar_pixels_b_ptr();
   const len = wasm.ar_pixels_b_len();
-  return { w, h, pixels: new Uint8Array(memory.buffer, ptr, len).slice() };
+  return { w, h, pixels: bytesAt(ptr, len) };
 }
 
-/** In the module's own memory: to be copied before the next call into it. */
+/** The file the module last encoded. */
 function encodedBytes() {
-  const ptr = wasm.ar_bytes_ptr();
-  const len = wasm.ar_bytes_len();
-  return new Uint8Array(memory.buffer, ptr, len);
+  return bytesAt(wasm.ar_bytes_ptr(), wasm.ar_bytes_len());
 }
 
 // Operations
@@ -515,7 +568,7 @@ async function exportImage({ settings, format, quality, max_size, original_name,
     // not be saved under a .webp name.
     if (blob.type !== 'image/webp') throw new Error('this browser cannot encode WebP');
     if (info.exif) {
-      blob = await withExif(blob, encodedBytes().slice(), w, h);
+      blob = await withExif(blob, encodedBytes(), w, h);
     }
   } else {
     blob = new Blob([encodedBytes()], { type: info.mime });

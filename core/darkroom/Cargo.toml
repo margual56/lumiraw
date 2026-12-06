@@ -13,3 +13,4 @@ lumiraw-core = { path = ".." }
 kit = { path = "../kit" }
 critic = { path = "../critic", default-features = false }
 serde_json = "1"
+rayon = "1"

@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown, wasm32-wasip1-threads
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: core
@@ -38,6 +38,8 @@ jobs:
           cache-on-failure: true
       - name: The modules compile for the browser
         run: cargo check --profile ci --manifest-path core/Cargo.toml -p darkroom -p critic --target wasm32-unknown-unknown
+      - name: The developer compiles with threads
+        run: cargo check --profile ci --manifest-path core/Cargo.toml -p darkroom --target wasm32-wasip1-threads
 
   web:
     name: Site

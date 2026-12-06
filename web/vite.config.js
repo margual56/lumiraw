@@ -10,8 +10,21 @@ function version() {
   return found ? found[1] : '0.0.0';
 }
 
+/** The isolation static/_headers asks Cloudflare for, from the dev and preview
+ *  servers too, so the developer's threads run there (src/lib/wasm/worker.js). */
+function isolated() {
+  const add = (server) => {
+    server.middlewares.use((req, res, next) => {
+      res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+      res.setHeader('Cross-Origin-Embedder-Policy', 'credentialless');
+      next();
+    });
+  };
+  return { name: 'isolated', configureServer: add, configurePreviewServer: add };
+}
+
 export default {
-  plugins: [tailwindcss(), sveltekit()],
+  plugins: [isolated(), tailwindcss(), sveltekit()],
   define: { __APP_VERSION__: JSON.stringify(version()) },
   worker: { format: 'es' },
   // Lens, look and scoring files are fetched on demand, never inlined.

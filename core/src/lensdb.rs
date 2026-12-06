@@ -1,6 +1,7 @@
 //! Lens corrections from the lensfun database, evaluated ourselves.
 
 use kit::Image;
+use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -694,9 +695,10 @@ pub fn apply_vignetting(img: &mut Image, m: &LensMatch) -> Value {
         Some(_) => (cx * cx + cy * cy).sqrt().max(1.0),
         None => m.calibration_unit(img.w, img.h, true),
     };
-    for y in 0..img.h {
+    let w = img.w;
+    img.d.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
         let dy = (y as f32 - cy) / unit;
-        for x in 0..img.w {
+        for (x, px) in row.chunks_exact_mut(3).enumerate() {
             let dx = (x as f32 - cx) / unit;
             let r2 = dx * dx + dy * dy;
             let c = match embedded {
@@ -707,12 +709,11 @@ pub fn apply_vignetting(img: &mut Image, m: &LensMatch) -> Value {
                 }
             };
             let gain = vignetting_gain(c);
-            let i = (y * img.w + x) * 3;
-            for ch in 0..3 {
-                img.d[i + ch] *= gain;
+            for v in px {
+                *v *= gain;
             }
         }
-    }
+    });
     let gain = corner_mean(img) / before.max(1e-9);
     json!({"applied": true, "source": if embedded.is_some() { "camera" } else { "lensfun" },
            "corner_gain_ev": ((gain.max(1e-6).log2() * 1000.0).round() / 1000.0)})
@@ -768,20 +769,20 @@ pub fn apply_geometry(img: &Image, m: &LensMatch, distortion: bool, tca: bool) -
     // channel when lateral CA is not being corrected, since then all three
     // channels come from the same place.
     let mut out = Image::new(w, h);
-    for y in 0..h {
+    out.d.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
         let ny = (y as f32 - cy) / unit;
         for x in 0..w {
             let nx = (x as f32 - cx) / unit;
             let ru = (nx * nx + ny * ny).sqrt() / scale;
             let base = if ru > 1e-9 { dist_ratio(&dk, ru) } else { 1.0 };
-            let i = (y * w + x) * 3;
+            let i = x * 3;
             let place = |chan: f32| {
                 let f = base * chan / scale;
                 (cx + nx * unit * f, cy + ny * unit * f)
             };
             if tk.model == 0 {
                 let (sx, sy) = place(1.0);
-                out.d[i..i + 3].copy_from_slice(&kit::sample_lanczos(img, [0, 1, 2], sx, sy));
+                row[i..i + 3].copy_from_slice(&kit::sample_lanczos(img, [0, 1, 2], sx, sy));
                 continue;
             }
             for c in 0..3 {
@@ -799,10 +800,10 @@ pub fn apply_geometry(img: &Image, m: &LensMatch, distortion: bool, tca: bool) -
                     _ => 1.0,
                 };
                 let (sx, sy) = place(chan);
-                out.d[i + c] = kit::sample_lanczos(img, [c], sx, sy)[0];
+                row[i + c] = kit::sample_lanczos(img, [c], sx, sy)[0];
             }
         }
-    }
+    });
     (out, json!({"applied": true, "distortion": dk.model != 0, "tca": tk.model != 0,
                  "scale": ((scale * 10000.0).round() / 10000.0)}))
 }
@@ -824,13 +825,12 @@ fn apply_embedded_geometry(img: &Image, e: &Embedded, distortion: bool, tca: boo
     let scale = if distortion { autoscale(&dist, w, h, unit, cx, cy) } else { 1.0 };
 
     let mut out = Image::new(w, h);
-    for y in 0..h {
+    out.d.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
         let ny = (y as f32 - cy) / unit;
         for x in 0..w {
             let nx = (x as f32 - cx) / unit;
             let ru = (nx * nx + ny * ny).sqrt() / scale;
             let base = dist(ru) / scale;
-            let i = (y * w + x) * 3;
             for c in 0..3 {
                 let chan = match (tca, c) {
                     (true, 0) => spline(&e.ca_r, ru),
@@ -839,10 +839,10 @@ fn apply_embedded_geometry(img: &Image, e: &Embedded, distortion: bool, tca: boo
                 };
                 let f = base * chan;
                 let (sx, sy) = (cx + nx * unit * f, cy + ny * unit * f);
-                out.d[i + c] = kit::sample_lanczos(img, [c], sx, sy)[0];
+                row[x * 3 + c] = kit::sample_lanczos(img, [c], sx, sy)[0];
             }
         }
-    }
+    });
     (out, json!({"applied": true, "distortion": distortion, "tca": tca,
                  "scale": ((scale * 10000.0).round() / 10000.0)}))
 }

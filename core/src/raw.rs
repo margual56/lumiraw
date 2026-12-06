@@ -1,5 +1,6 @@
 //! The one place the raw decoder is spoken to.
 
+use rayon::prelude::*;
 use crate::opcode::GainMap;
 use rawler::formats::tiff::{reader::TiffReader, GenericTiffReader, Value};
 use rawler::tags::DngTag;
@@ -161,16 +162,17 @@ impl Raw {
         let (x0, y0, w, h) = self.active;
         let columns: Vec<Vec<_>> = self.gains.iter()
             .map(|m| (0..mosaic.w - x0).map(|x| m.place(x, w, 1)).collect()).collect();
-        let mut gains = vec![1f32; mosaic.w - x0];
-        for (y, row) in mosaic.d.chunks_exact_mut(mosaic.w).skip(y0).enumerate() {
-            gains.fill(1.0);
-            for (map, columns) in self.gains.iter().zip(&columns) {
-                map.row(y, h, columns, &mut gains);
-            }
-            for (v, g) in row[x0..].iter_mut().zip(&gains) {
-                *v *= g;
-            }
-        }
+        let mw = mosaic.w;
+        mosaic.d.par_chunks_exact_mut(mw).skip(y0).enumerate()
+            .for_each_init(|| vec![1f32; mw - x0], |gains, (y, row)| {
+                gains.fill(1.0);
+                for (map, columns) in self.gains.iter().zip(&columns) {
+                    map.row(y, h, columns, gains);
+                }
+                for (v, g) in row[x0..].iter_mut().zip(gains.iter()) {
+                    *v *= g;
+                }
+            });
     }
 
     /// `normalised` for every photosite of a mosaic. The levels repeat over a
@@ -194,13 +196,13 @@ impl Raw {
             })
             .collect();
         let mut out = Plane::new(self.width, self.height);
-        let rows = out.d.chunks_exact_mut(self.width).zip(self.data.chunks_exact(self.width));
-        for (y, (dst, src)) in rows.enumerate() {
+        let rows = out.d.par_chunks_exact_mut(self.width).zip(self.data.par_chunks_exact(self.width));
+        rows.enumerate().for_each(|(y, (dst, src))| {
             let tile = &levels[(y % th) * tw..][..tw];
             for ((d, v), (black, range)) in dst.iter_mut().zip(src).zip(tile.iter().cycle()) {
                 *d = (v - black) / range;
             }
-        }
+        });
         out
     }
 }

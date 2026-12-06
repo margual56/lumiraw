@@ -2,6 +2,7 @@
 //! pixel.
 
 use crate::image::{Image, Plane};
+use rayon::prelude::*;
 
 // Resampling, matching Pillow's `Image.resize(..., BILINEAR)`.
 /// Pillow scales the triangle filter's support by the downscale factor, which
@@ -63,7 +64,7 @@ pub fn resize_rgb(img: &Image, w: usize, h: usize) -> Image {
 fn resize<const C: usize>(src: &[f32], sw: usize, sh: usize, w: usize, h: usize) -> Vec<f32> {
     let (ks, bounds, kk) = coeffs(sw, w);
     let mut tmp = vec![0f32; w * sh * C];
-    for (dst, row) in tmp.chunks_exact_mut(w * C).zip(src.chunks_exact(sw * C)) {
+    tmp.par_chunks_exact_mut(w * C).zip(src.par_chunks_exact(sw * C)).for_each(|(dst, row)| {
         for x in 0..w {
             let xmin = bounds[x * 2] as usize;
             let n = bounds[x * 2 + 1] as usize;
@@ -77,13 +78,13 @@ fn resize<const C: usize>(src: &[f32], sw: usize, sh: usize, w: usize, h: usize)
             }
             dst[x * C..(x + 1) * C].copy_from_slice(&acc);
         }
-    }
+    });
     // A whole source row at a time, weighted into the output row, so the
     // inner loop runs along memory instead of down a column.
     let (ks, bounds, kk) = coeffs(sh, h);
     let stride = w * C;
     let mut out = vec![0f32; stride * h];
-    for (y, dst) in out.chunks_exact_mut(stride).enumerate() {
+    out.par_chunks_exact_mut(stride).enumerate().for_each(|(y, dst)| {
         let ymin = bounds[y * 2] as usize;
         let n = bounds[y * 2 + 1] as usize;
         for i in 0..n {
@@ -93,7 +94,7 @@ fn resize<const C: usize>(src: &[f32], sw: usize, sh: usize, w: usize, h: usize)
                 *o += *s * k;
             }
         }
-    }
+    });
     out
 }
 
@@ -115,6 +116,9 @@ pub fn thumbnail_size(w: usize, h: usize, long_edge: usize) -> (usize, usize) {
 }
 
 // Blurs
+/// Columns per job in `box_blur`'s pass down the columns.
+const BLUR_COLUMNS: usize = 256;
+
 /// Separable box blur, normalised at the borders.
 pub fn box_blur(p: &Plane, r: usize) -> Plane {
     if r < 1 {
@@ -124,9 +128,7 @@ pub fn box_blur(p: &Plane, r: usize) -> Plane {
     let mut tmp = Plane::new(w, h);
     // rows: a sliding window along each row
     let inv: Vec<f32> = (0..=2 * r + 1).map(|n| if n > 0 { 1.0 / n as f32 } else { 0.0 }).collect();
-    for y in 0..h {
-        let row = &p.d[y * w..(y + 1) * w];
-        let out = &mut tmp.d[y * w..(y + 1) * w];
+    tmp.d.par_chunks_exact_mut(w).zip(p.d.par_chunks_exact(w)).for_each(|(out, row)| {
         let mut sum = 0.0f32;
         for v in row.iter().take(r.min(w)) {
             sum += *v;
@@ -142,31 +144,49 @@ pub fn box_blur(p: &Plane, r: usize) -> Plane {
             let hi = (x + r + 1).min(w);
             out[x] = sum * inv[hi - lo];
         }
-    }
-    // columns: one running sum per column, slid down the frame row by row
+    });
+    // columns: one running sum per column, slid down the frame row by row.
+    // Columns are taken a strip at a time, so each adds up in the same order
+    // as it would on one thread.
+    let strips: Vec<Vec<f32>> = (0..w.div_ceil(BLUR_COLUMNS)).into_par_iter()
+        .map(|k| {
+            let x0 = k * BLUR_COLUMNS;
+            let sw = BLUR_COLUMNS.min(w - x0);
+            let col = |y: usize| &tmp.d[y * w + x0..y * w + x0 + sw];
+            let mut out = vec![0f32; sw * h];
+            let mut sum = vec![0f32; sw];
+            for y in 0..r.min(h) {
+                for (s, v) in sum.iter_mut().zip(col(y)) {
+                    *s += *v;
+                }
+            }
+            for y in 0..h {
+                if y + r < h {
+                    for (s, v) in sum.iter_mut().zip(col(y + r)) {
+                        *s += *v;
+                    }
+                }
+                if y > r {
+                    for (s, v) in sum.iter_mut().zip(col(y - r - 1)) {
+                        *s -= *v;
+                    }
+                }
+                let k = inv[(y + r + 1).min(h) - y.saturating_sub(r)];
+                for (o, s) in out[y * sw..(y + 1) * sw].iter_mut().zip(&sum) {
+                    *o = *s * k;
+                }
+            }
+            out
+        })
+        .collect();
+    drop(tmp);
     let mut out = Plane::new(w, h);
-    let mut sum = vec![0f32; w];
-    for y in 0..r.min(h) {
-        for (s, v) in sum.iter_mut().zip(&tmp.d[y * w..(y + 1) * w]) {
-            *s += *v;
+    out.d.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+        for (dst, strip) in row.chunks_mut(BLUR_COLUMNS).zip(&strips) {
+            let sw = dst.len();
+            dst.copy_from_slice(&strip[y * sw..(y + 1) * sw]);
         }
-    }
-    for y in 0..h {
-        if y + r < h {
-            for (s, v) in sum.iter_mut().zip(&tmp.d[(y + r) * w..(y + r + 1) * w]) {
-                *s += *v;
-            }
-        }
-        if y > r {
-            for (s, v) in sum.iter_mut().zip(&tmp.d[(y - r - 1) * w..(y - r) * w]) {
-                *s -= *v;
-            }
-        }
-        let k = inv[(y + r + 1).min(h) - y.saturating_sub(r)];
-        for (o, s) in out.d[y * w..(y + 1) * w].iter_mut().zip(&sum) {
-            *o = *s * k;
-        }
-    }
+    });
     out
 }
 
@@ -199,36 +219,31 @@ pub fn guided_filter_each<const N: usize>(guide: &Plane, srcs: [&Plane; N], radi
 
     let gi = resize_plane(guide, sw, sh);
     let mut gg = Plane::new(sw, sh);
-    for i in 0..gi.d.len() {
-        gg.d[i] = gi.d[i] * gi.d[i];
-    }
+    gg.d.par_iter_mut().zip(&gi.d).for_each(|(o, g)| *o = g * g);
     let mean_i = box_blur(&gi, r);
     let mean_gg = box_blur(&gg, r);
 
     srcs.map(|src| {
         let pi = resize_plane(src, sw, sh);
         let mut gp = Plane::new(sw, sh);
-        for i in 0..gi.d.len() {
-            gp.d[i] = gi.d[i] * pi.d[i];
-        }
+        gp.d.par_iter_mut().zip(&gi.d).zip(&pi.d).for_each(|((o, g), p)| *o = g * p);
         let mean_p = box_blur(&pi, r);
         let mean_gp = box_blur(&gp, r);
 
         let mut a = Plane::new(sw, sh);
         let mut b = Plane::new(sw, sh);
-        for i in 0..a.d.len() {
+        a.d.par_iter_mut().zip(&mut b.d).enumerate().for_each(|(i, (a, b))| {
             let var_i = mean_gg.d[i] - mean_i.d[i] * mean_i.d[i];
             let cov = mean_gp.d[i] - mean_i.d[i] * mean_p.d[i];
-            a.d[i] = cov / (var_i + eps);
-            b.d[i] = mean_p.d[i] - a.d[i] * mean_i.d[i];
-        }
+            *a = cov / (var_i + eps);
+            *b = mean_p.d[i] - *a * mean_i.d[i];
+        });
         let a = resize_plane(&box_blur(&a, r), w, h);
         let b = resize_plane(&box_blur(&b, r), w, h);
 
         let mut out = Plane::new(w, h);
-        for i in 0..out.d.len() {
-            out.d[i] = a.d[i] * guide.d[i] + b.d[i];
-        }
+        out.d.par_iter_mut().zip(&a.d).zip(&guide.d).zip(&b.d)
+            .for_each(|(((o, a), g), b)| *o = a * g + b);
         out
     })
 }

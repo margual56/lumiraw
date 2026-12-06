@@ -1,5 +1,7 @@
 //! The two buffers everything works on.
 
+use rayon::prelude::*;
+
 #[derive(Clone, Debug)]
 pub struct Plane {
     pub w: usize,
@@ -87,15 +89,13 @@ impl Image {
         out
     }
     pub fn scale_channels(&mut self, g: [f32; 3]) {
-        for px in self.px_mut() {
+        self.px_mut().par_iter_mut().for_each(|px| {
             px[0] *= g[0];
             px[1] *= g[1];
             px[2] *= g[2];
-        }
+        });
     }
     pub fn scale(&mut self, g: f32) {
-        for v in self.d.iter_mut() {
-            *v *= g;
-        }
+        self.d.par_iter_mut().for_each(|v| *v *= g);
     }
 }

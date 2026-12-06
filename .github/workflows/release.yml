@@ -61,7 +61,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.plan.outputs.bump != 'none'
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown, wasm32-wasip1-threads
       - uses: Swatinem/rust-cache@v2
         if: steps.plan.outputs.bump != 'none'
         with:
@@ -84,7 +84,7 @@ jobs:
         if: steps.plan.outputs.bump != 'none'
         run: |
           tools/build.sh --wasm
-          for module in darkroom critic; do
+          for module in darkroom darkroom-threads critic; do
             grep -aq "LumiRaw ${{ steps.bump.outputs.version }}" "web/src/lib/wasm/$module.wasm" \
               || { echo "::error::$module.wasm does not say ${{ steps.bump.outputs.version }}"; exit 1; }
           done

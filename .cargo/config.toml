@@ -2,3 +2,8 @@
 # simd128 is baseline in every current browser. The getrandom backend is for
 # rawler's `uuid`, which is never called: see Cargo.toml.
 rustflags = ["-C", "target-feature=+simd128", "--cfg", 'getrandom_backend="unsupported"']
+
+[target.wasm32-wasip1-threads]
+# The developer's module with threads: memory shared with its workers, and up
+# to all 4 GB a wasm32 module can address.
+rustflags = ["-C", "target-feature=+simd128", "-C", "link-arg=--max-memory=4294967296"]

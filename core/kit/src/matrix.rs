@@ -1,5 +1,6 @@
 //! 3x3 matrices, for colour (in f32) and for the framing homography (in f64).
 
+use rayon::prelude::*;
 use std::ops::Index;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -93,9 +94,9 @@ matrix3!(f64);
 impl Mat3 {
     /// Every pixel of an interleaved RGB buffer through this matrix.
     pub fn apply_to(&self, pixels: &mut [f32]) {
-        for px in pixels.chunks_exact_mut(3) {
+        pixels.par_chunks_exact_mut(3).for_each(|px| {
             let out = self.apply([px[0], px[1], px[2]]);
             px.copy_from_slice(&out);
-        }
+        });
     }
 }

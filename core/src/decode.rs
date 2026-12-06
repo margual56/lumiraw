@@ -1,5 +1,6 @@
 //! Raw decoding: file bytes -> linear sRGB, plus the EXIF the pipeline reasons about.
 
+use rayon::prelude::*;
 use kit::{smoothstep, Image, Mat3, Matrix3, Plane};
 use crate::raw::{self, CFA};
 pub use crate::raw::DecodeError;
@@ -185,7 +186,7 @@ fn develop_raw(raw: &raw::Raw, mut meta: Meta, denoiser: Option<Denoiser>) -> De
                 meta.denoised = crate::denoise::denoise(&mut cfa_plane, cfa, raw.area, d.net, d.progress);
             }
             raw.even_out(&mut cfa_plane);
-            for (y, row) in cfa_plane.d.chunks_exact_mut(raw.width).enumerate() {
+            cfa_plane.d.par_chunks_exact_mut(raw.width).enumerate().for_each(|(y, row)| {
                 let gains: Vec<f32> = (0..cfa.width).map(|x| wb[cfa.color_at(y, x).min(2)]).collect();
                 // Only the top is clamped. Noise around black is as much
                 // below zero as above; cutting it off before the gains (two to
@@ -194,7 +195,7 @@ fn develop_raw(raw: &raw::Raw, mut meta: Meta, denoiser: Option<Denoiser>) -> De
                 for (v, g) in row.iter_mut().zip(gains.iter().cycle()) {
                     *v = v.min(1.0) * g;
                 }
-            }
+            });
             // The pattern is looked up at absolute sensor positions, so the
             // usable area may start anywhere without swapping red and blue.
             demosaic_any(&cfa_plane, cfa, x0, y0, w, h)
@@ -216,7 +217,7 @@ fn develop_raw(raw: &raw::Raw, mut meta: Meta, denoiser: Option<Denoiser>) -> De
     };
     // Each channel's ceiling is where the white balance put it, and is only
     // known here, before reconstruction fills it in and the matrix mixes it.
-    let saturation = cam.px().iter().map(|p| {
+    let saturation = cam.px().par_iter().map(|p| {
         let full = (0..3).map(|c| p[c] / wb[c].max(1e-6)).fold(0.0f32, f32::max);
         (full.clamp(0.0, 1.0) * 255.0).round() as u8
     }).collect();
@@ -225,14 +226,10 @@ fn develop_raw(raw: &raw::Raw, mut meta: Meta, denoiser: Option<Denoiser>) -> De
     // Camera RGB to linear sRGB, unclamped except that a pixel with no light
     // in it goes to black.
     let m = cam_to_srgb(&scene_matrix(&raw.matrices, &raw.wb));
-    for px in cam.d.chunks_exact_mut(3) {
-        let out = m.apply([px[0], px[1], px[2]]);
-        if kit::luminance_px(&out) > 0.0 {
-            px.copy_from_slice(&out);
-        } else {
-            px.fill(0.0);
-        }
-    }
+    cam.px_mut().par_iter_mut().for_each(|px| {
+        let out = m.apply(*px);
+        *px = if kit::luminance_px(&out) > 0.0 { out } else { [0.0; 3] };
+    });
 
     // Not every decoder reads the orientation (rawler's ARW one does not).
     let orientation = match raw.orientation {
@@ -532,10 +529,11 @@ fn reconstruct_highlights(img: &mut Image, wb: &[f32; 3]) {
         return;
     };
 
-    for y in 0..img.h {
-        for x in 0..img.w {
-            let i = (y * img.w + x) * 3;
-            let px = [img.d[i], img.d[i + 1], img.d[i + 2]];
+    let w = img.w;
+    img.d.par_chunks_exact_mut(w * 3).enumerate().for_each(|(y, row)| {
+        for x in 0..w {
+            let i = x * 3;
+            let px = [row[i], row[i + 1], row[i + 2]];
             if px[0] < onset[0] && px[1] < onset[1] && px[2] < onset[2] {
                 continue;
             }
@@ -557,7 +555,7 @@ fn reconstruct_highlights(img: &mut Image, wb: &[f32; 3]) {
             order.sort_by(|a, b| b.partial_cmp(a).unwrap());
             let core = order[1];
             if core <= 0.0 {
-                img.d[i..i + 3].copy_from_slice(&v);
+                row[i..i + 3].copy_from_slice(&v);
                 continue;
             }
 
@@ -587,9 +585,9 @@ fn reconstruct_highlights(img: &mut Image, wb: &[f32; 3]) {
                 // toward the blown ones bleaches the colour out.
                 v[c] += core * blown[c] * (want - v[c]);
             }
-            img.d[i..i + 3].copy_from_slice(&v);
+            row[i..i + 3].copy_from_slice(&v);
         }
-    }
+    });
 }
 
 /// dcraw's `cam_xyz_coeff`: compose with the sRGB primaries, normalise each
@@ -820,10 +818,11 @@ pub fn demosaic(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usize, h: u
     let (bw, reach) = (w + 2 * REACH, REACH as isize);
     let columns: Vec<usize> = (0..bw).map(|x| kit::reflect((x0 + x) as isize - reach, cfa.w)).collect();
     let mut out = Image::new(w, h);
-    let mut strip_of = Strip::new(bw, STRIP + 2 * REACH);
-    // The colour the row has beside green, and the one it has not.
-    let (mut beside, mut other) = (vec![0f32; w], vec![0f32; w]);
-    for (strip, rows) in out.d.chunks_mut(STRIP * w * 3).enumerate() {
+    // Strips in parallel, each job with buffers of its own: the strip, and the
+    // colour the row has beside green and the one it has not.
+    let buffers = || (Strip::new(bw, STRIP + 2 * REACH), vec![0f32; w], vec![0f32; w]);
+    out.d.par_chunks_mut(STRIP * w * 3).enumerate()
+        .for_each_init(buffers, |(strip_of, beside, other), (strip, rows)| {
         let top = strip * STRIP;
         let bh = rows.len() / (w * 3) + 2 * REACH;
         // Which colour each place of the strip is: two by two, as `REACH` is even.
@@ -842,7 +841,7 @@ pub fn demosaic(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usize, h: u
             }
         }
         strip_of.find_green(greens, bh);
-        let Strip { root, green, less, .. } = &strip_of;
+        let Strip { root, green, less, .. } = &*strip_of;
         for (y, line) in rows.chunks_exact_mut(w * 3).enumerate() {
             let y = y + REACH;
             let at = |dy: usize, dx: usize| &less[(y + dy - 1) * bw + REACH + dx - 1..][..w];
@@ -859,13 +858,13 @@ pub fn demosaic(cfa: &Plane, pattern: &CFA, x0: usize, y0: usize, w: usize, h: u
                 beside[x] = if is_green { across } else { root[x] };
                 other[x] = if is_green { down } else { diagonal };
             }
-            let (red, blue) = if phase[y & 1][1 - greens[y & 1]] == 0 { (&beside, &other) }
-                              else { (&other, &beside) };
+            let (red, blue) = if phase[y & 1][1 - greens[y & 1]] == 0 { (&*beside, &*other) }
+                              else { (&*other, &*beside) };
             for (((px, r), g), b) in line.as_chunks_mut::<3>().0.iter_mut().zip(red).zip(green).zip(blue) {
                 *px = [light(*r), light(*g), light(*b)];
             }
         }
-    }
+    });
     out
 }
 

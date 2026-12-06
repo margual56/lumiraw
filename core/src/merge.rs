@@ -1186,14 +1186,13 @@ fn difference(a: &kit::Plane, b: &kit::Plane, (dx, dy): (i32, i32),
 /// difference of all it tried.
 fn search(a: &kit::Plane, b: &kit::Plane, around: (i32, i32), r: (i32, i32),
           rect: (usize, usize, usize, usize)) -> Option<((i32, i32), f32, f32)> {
-    let tried: Vec<((i32, i32), Option<f32>)> = (-r.1..=r.1).into_par_iter()
+    let tried: Vec<((i32, i32), f32)> = (-r.1..=r.1).into_par_iter()
         .flat_map_iter(|dy| (-r.0..=r.0).map(move |dx| (around.0 + dx, around.1 + dy)))
-        .map(|c| (c, difference(a, b, c, rect)))
+        .filter_map(|c| difference(a, b, c, rect).map(|d| (c, d)))
         .collect();
     let mut best: Option<((i32, i32), f32)> = None;
-    let mut all = Vec::new();
+    let mut all = Vec::with_capacity(tried.len());
     for (c, d) in tried {
-        let Some(d) = d else { continue };
         all.push(d);
         if best.is_none_or(|(_, bd)| d < bd) {
             best = Some((c, d));

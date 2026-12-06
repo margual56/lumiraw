@@ -20,7 +20,7 @@ const session = {
 
 import { stamp } from './stamp.js';
 import { withExif } from './webp.js';
-import { wasiImports } from './wasi.js';
+import { threadImports } from './wasi.js';
 
 // Imported rather than fetched from a fixed path so the bundler fingerprints
 // them.
@@ -77,11 +77,11 @@ const LAST_PAGES = 65536;
 /** The threads' workers, so a module started again can let the old ones go. */
 let threads = [];
 
-/** The module's bytes from `ptr`: copied out when the memory is shared, which
- *  decoding text and making blobs refuse. */
+/** A copy of the module's bytes from `ptr`. Copied because the next call
+ *  into it may grow (and so move) its memory, and because decoding text and
+ *  making blobs refuse memory that is shared. */
 function bytesAt(ptr, len) {
-  const view = new Uint8Array(memory.buffer, ptr, len);
-  return THREADED ? view.slice() : view;
+  return new Uint8Array(memory.buffer, ptr, len).slice();
 }
 
 /** wasm calls back into here at every stage boundary. */
@@ -107,15 +107,16 @@ function spawn(module, arg, started) {
 async function start() {
   for (const worker of threads) worker.terminate();
   threads = [];
-  if (!THREADED) return compile(wasmUrl, { env: { host_progress: hostProgress } });
+  if (!THREADED) {
+    const made = await compile(wasmUrl, { env: { host_progress: hostProgress } });
+    memory = made.instance.exports.memory;
+    return made;
+  }
   memory = new WebAssembly.Memory({ initial: FIRST_PAGES, maximum: LAST_PAGES, shared: true });
   const started = [];
   let module = null;
-  const made = await compile(threadedUrl, {
-    env: { memory, host_progress: hostProgress },
-    wasi_snapshot_preview1: wasiImports(() => memory),
-    wasi: { 'thread-spawn': (arg) => spawn(module, arg, started) },
-  });
+  const made = await compile(threadedUrl,
+    threadImports(memory, hostProgress, (arg) => spawn(module, arg, started)));
   module = made.module;
   made.instance.exports._initialize();
   // Every thread is asked for, and has started, before any work can wait on one.
@@ -146,7 +147,6 @@ async function init() {
     fetchBytes(camerasUrl).catch(() => null),
   ]);
   wasm = module.instance.exports;
-  memory = wasm.memory ?? memory;
   wasm.ar_version();
   const { version } = readJson();
   // The database as far as this session had got with it: a module started
@@ -238,8 +238,7 @@ function primary() {
   const h = wasm.ar_height();
   const ptr = wasm.ar_pixels_ptr();
   const len = wasm.ar_pixels_len();
-  // Copy out: the next call into wasm may grow (and therefore move) memory.
-  return { w, h, pixels: new Uint8Array(memory.buffer, ptr, len).slice() };
+  return { w, h, pixels: bytesAt(ptr, len) };
 }
 
 function secondary() {
@@ -247,11 +246,10 @@ function secondary() {
   const h = wasm.ar_height_b();
   const ptr = wasm.ar_pixels_b_ptr();
   const len = wasm.ar_pixels_b_len();
-  return { w, h, pixels: new Uint8Array(memory.buffer, ptr, len).slice() };
+  return { w, h, pixels: bytesAt(ptr, len) };
 }
 
-/** In the module's own memory, unless it is shared: to be copied before the
- *  next call into it. */
+/** The file the module last encoded. */
 function encodedBytes() {
   return bytesAt(wasm.ar_bytes_ptr(), wasm.ar_bytes_len());
 }
@@ -570,7 +568,7 @@ async function exportImage({ settings, format, quality, max_size, original_name,
     // not be saved under a .webp name.
     if (blob.type !== 'image/webp') throw new Error('this browser cannot encode WebP');
     if (info.exif) {
-      blob = await withExif(blob, encodedBytes().slice(), w, h);
+      blob = await withExif(blob, encodedBytes(), w, h);
     }
   } else {
     blob = new Blob([encodedBytes()], { type: info.mime });

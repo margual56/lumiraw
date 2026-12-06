@@ -201,14 +201,14 @@ pub fn denoise(cfa: &mut Plane, pattern: &CFA, area: (usize, usize, usize, usize
     let source = packed.clone();
     // A tile per thread at a time, written back between rounds, where the
     // progress can be told.
-    let origin = |tx: usize, ty: usize| ((tx * step) as isize - MARGIN as isize,
-                                         (ty * step) as isize - MARGIN as isize);
-    let tiles: Vec<(usize, usize)> = (0..tiles_y)
-        .flat_map(|ty| (0..tiles_x).map(move |tx| (tx, ty))).collect();
+    let origin = |i: usize| (((i % tiles_x) * step) as isize - MARGIN as isize,
+                             ((i / tiles_x) * step) as isize - MARGIN as isize);
+    let n = tiles_x * tiles_y;
     let at_once = rayon::current_num_threads();
-    for (k, batch) in tiles.chunks(at_once).enumerate() {
-        let outs: Vec<Vec<f32>> = batch.par_iter().map(|&(tx, ty)| {
-            let (ox, oy) = origin(tx, ty);
+    for start in (0..n).step_by(at_once) {
+        let batch = start..(start + at_once).min(n);
+        let outs: Vec<Vec<f32>> = batch.clone().into_par_iter().map(|i| {
+            let (ox, oy) = origin(i);
             let mut input = vec![0f32; tile * tile * 4];
             for y in 0..tile {
                 let syy = kit::reflect(oy + y as isize, ph);
@@ -222,8 +222,8 @@ pub fn denoise(cfa: &mut Plane, pattern: &CFA, area: (usize, usize, usize, usize
             }
             net.run(input).swap_remove(0)
         }).collect();
-        for (&(tx, ty), out) in batch.iter().zip(outs) {
-            let (ox, oy) = origin(tx, ty);
+        for (i, out) in batch.clone().zip(outs) {
+            let (ox, oy) = origin(i);
             for y in MARGIN..tile - MARGIN {
                 let py = oy + y as isize;
                 if py < 0 || py >= ph as isize {
@@ -242,7 +242,7 @@ pub fn denoise(cfa: &mut Plane, pattern: &CFA, area: (usize, usize, usize, usize
                 }
             }
         }
-        progress((k * at_once + batch.len()) as f32 / tiles.len() as f32);
+        progress(batch.end as f32 / n as f32);
     }
     for y in 0..ph {
         let r0 = (sy + 2 * y) * cfa.w + sx;

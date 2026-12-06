@@ -182,9 +182,9 @@ pub fn box_blur(p: &Plane, r: usize) -> Plane {
     drop(tmp);
     let mut out = Plane::new(w, h);
     out.d.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
-        for (k, strip) in strips.iter().enumerate() {
-            let (x0, sw) = (k * BLUR_COLUMNS, strip.len() / h);
-            row[x0..x0 + sw].copy_from_slice(&strip[y * sw..(y + 1) * sw]);
+        for (dst, strip) in row.chunks_mut(BLUR_COLUMNS).zip(&strips) {
+            let sw = dst.len();
+            dst.copy_from_slice(&strip[y * sw..(y + 1) * sw]);
         }
     });
     out

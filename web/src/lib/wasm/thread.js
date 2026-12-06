@@ -4,15 +4,12 @@
  * goes.
  */
 
-import { wasiImports } from './wasi.js';
+import { threadImports } from './wasi.js';
 
 onmessage = ({ data: { module, memory, tid, arg } }) => {
-  const instance = new WebAssembly.Instance(module, {
-    env: { memory, host_progress: () => {} },
-    wasi_snapshot_preview1: wasiImports(() => memory),
-    // The pipeline's threads start no threads of their own.
-    wasi: { 'thread-spawn': () => -1 },
-  });
+  // Progress is the pipeline worker's to report, and the pipeline's threads
+  // start no threads of their own.
+  const instance = new WebAssembly.Instance(module, threadImports(memory, () => {}, () => -1));
   postMessage('started');
   // Never returns while there is work to wait for.
   instance.exports.wasi_thread_start(tid, arg);

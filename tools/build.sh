@@ -28,8 +28,8 @@ if [[ "${1:-}" == "--db" ]]; then
   python tools/split_lensfun.py
 fi
 
-if command -v cargo >/dev/null && rustup target list --installed 2>/dev/null | grep -q wasm32-unknown-unknown \
-    && rustup target list --installed 2>/dev/null | grep -q wasm32-wasip1-threads; then
+targets=$(command -v cargo >/dev/null && rustup target list --installed 2>/dev/null || true)
+if grep -q wasm32-unknown-unknown <<<"$targets" && grep -q wasm32-wasip1-threads <<<"$targets"; then
   build_wasm
   echo "rebuilt the wasm modules from core/darkroom and core/critic"
 else

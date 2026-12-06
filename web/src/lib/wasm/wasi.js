@@ -7,10 +7,10 @@
 
 const ERRNO_BADF = 8;
 
-/** `memory` is a function, since the module's memory is only known once it is. */
-export function wasiImports(memory) {
-  const view = () => new DataView(memory().buffer);
-  const bytes = (ptr, len) => new Uint8Array(memory().buffer, ptr, len);
+function wasiImports(memory) {
+  // Views are made afresh each time, since the memory may have grown.
+  const view = () => new DataView(memory.buffer);
+  const bytes = (ptr, len) => new Uint8Array(memory.buffer, ptr, len);
   const decoder = new TextDecoder();
   return {
     random_get(ptr, len) {
@@ -53,5 +53,15 @@ export function wasiImports(memory) {
     sched_yield() {
       return 0;
     },
+  };
+}
+
+/** Everything the module with threads imports: its shared memory, where
+ *  progress goes, and how a thread is asked for. */
+export function threadImports(memory, progress, spawn) {
+  return {
+    env: { memory, host_progress: progress },
+    wasi_snapshot_preview1: wasiImports(memory),
+    wasi: { 'thread-spawn': spawn },
   };
 }

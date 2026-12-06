@@ -20,10 +20,12 @@ const session = {
 
 import { stamp } from './stamp.js';
 import { withExif } from './webp.js';
+import { wasiImports } from './wasi.js';
 
 // Imported rather than fetched from a fixed path so the bundler fingerprints
 // them.
 import wasmUrl from './darkroom.wasm?url';
+import threadedUrl from './darkroom-threads.wasm?url';
 import databaseUrl from './lensfun.json?url';
 import camerasUrl from './lenses/cameras.json?url';
 
@@ -62,10 +64,64 @@ const decoder = new TextDecoder();
 const TRANSFER = Symbol('transfer');
 const encoder = new TextEncoder();
 
+// With the page cross-origin isolated, memory can be shared, and the module
+// built with threads spreads its work over up to this many of them (see
+// core/darkroom's `ar_threads`). Otherwise the one without does it all here.
+const THREADED = self.crossOriginIsolated === true && typeof SharedArrayBuffer === 'function';
+const THREADS = Math.min(navigator.hardwareConcurrency || 4, 8);
+// Pages to start the shared memory with: more than the module's own data
+// needs, since an imported memory has to start at least that big.
+const FIRST_PAGES = 256;
+const LAST_PAGES = 65536;
+
+/** The threads' workers, so a module started again can let the old ones go. */
+let threads = [];
+
+/** The module's bytes from `ptr`: copied out when the memory is shared, which
+ *  decoding text and making blobs refuse. */
+function bytesAt(ptr, len) {
+  const view = new Uint8Array(memory.buffer, ptr, len);
+  return THREADED ? view.slice() : view;
+}
+
 /** wasm calls back into here at every stage boundary. */
 function hostProgress(fraction, ptr, len) {
-  const code = decoder.decode(new Uint8Array(memory.buffer, ptr, len));
+  const code = decoder.decode(bytesAt(ptr, len));
   if (current !== null) postMessage({ type: 'progress', id: current, fraction, code });
+}
+
+/** The module asks for a thread: a worker on the same module and memory. */
+function spawn(module, arg, started) {
+  const tid = threads.length + 1;
+  const worker = new Worker(new URL('./thread.js', import.meta.url), { type: 'module' });
+  started.push(new Promise((resolve, reject) => {
+    worker.onmessage = resolve;
+    worker.onerror = (event) => reject(new Error(event.message || 'a pipeline thread failed'));
+  }));
+  worker.postMessage({ module, memory, tid, arg });
+  threads.push(worker);
+  return tid;
+}
+
+/** The module and its instance: with threads, on memory shared with them. */
+async function start() {
+  for (const worker of threads) worker.terminate();
+  threads = [];
+  if (!THREADED) return compile(wasmUrl, { env: { host_progress: hostProgress } });
+  memory = new WebAssembly.Memory({ initial: FIRST_PAGES, maximum: LAST_PAGES, shared: true });
+  const started = [];
+  let module = null;
+  const made = await compile(threadedUrl, {
+    env: { memory, host_progress: hostProgress },
+    wasi_snapshot_preview1: wasiImports(() => memory),
+    wasi: { 'thread-spawn': (arg) => spawn(module, arg, started) },
+  });
+  module = made.module;
+  made.instance.exports._initialize();
+  // Every thread is asked for, and has started, before any work can wait on one.
+  made.instance.exports.ar_threads(THREADS);
+  await Promise.all(started);
+  return made;
 }
 
 /** Streaming compilation needs the server to say `application/wasm`; not every
@@ -86,11 +142,11 @@ const fetchBytes = (url) => fetch(url).then((r) => {
 
 async function init() {
   const [module, cameras] = await Promise.all([
-    compile(wasmUrl, { env: { host_progress: hostProgress } }),
+    start(),
     fetchBytes(camerasUrl).catch(() => null),
   ]);
   wasm = module.instance.exports;
-  memory = wasm.memory;
+  memory = wasm.memory ?? memory;
   wasm.ar_version();
   const { version } = readJson();
   // The database as far as this session had got with it: a module started
@@ -156,7 +212,7 @@ function readJson() {
   const ptr = wasm.ar_json_ptr();
   const len = wasm.ar_json_len();
   if (!len) return {};
-  return JSON.parse(decoder.decode(new Uint8Array(memory.buffer, ptr, len)));
+  return JSON.parse(decoder.decode(bytesAt(ptr, len)));
 }
 
 function fail(info) {
@@ -194,11 +250,10 @@ function secondary() {
   return { w, h, pixels: new Uint8Array(memory.buffer, ptr, len).slice() };
 }
 
-/** In the module's own memory: to be copied before the next call into it. */
+/** In the module's own memory, unless it is shared: to be copied before the
+ *  next call into it. */
 function encodedBytes() {
-  const ptr = wasm.ar_bytes_ptr();
-  const len = wasm.ar_bytes_len();
-  return new Uint8Array(memory.buffer, ptr, len);
+  return bytesAt(wasm.ar_bytes_ptr(), wasm.ar_bytes_len());
 }
 
 // Operations

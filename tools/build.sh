@@ -13,6 +13,9 @@ build_wasm() {
     cargo build --release --manifest-path core/Cargo.toml -p "$module" --target wasm32-unknown-unknown
     cp "core/target/wasm32-unknown-unknown/release/$module.wasm" "web/src/lib/wasm/$module.wasm"
   done
+  # The developer again, with threads, for a page that can share memory.
+  cargo build --release --manifest-path core/Cargo.toml -p darkroom --target wasm32-wasip1-threads
+  cp core/target/wasm32-wasip1-threads/release/darkroom.wasm web/src/lib/wasm/darkroom-threads.wasm
 }
 
 if [[ "${1:-}" == "--wasm" ]]; then
@@ -25,11 +28,12 @@ if [[ "${1:-}" == "--db" ]]; then
   python tools/split_lensfun.py
 fi
 
-if command -v cargo >/dev/null && rustup target list --installed 2>/dev/null | grep -q wasm32-unknown-unknown; then
+if command -v cargo >/dev/null && rustup target list --installed 2>/dev/null | grep -q wasm32-unknown-unknown \
+    && rustup target list --installed 2>/dev/null | grep -q wasm32-wasip1-threads; then
   build_wasm
   echo "rebuilt the wasm modules from core/darkroom and core/critic"
 else
-  for module in darkroom critic; do
+  for module in darkroom darkroom-threads critic; do
     test -f "web/src/lib/wasm/$module.wasm" || {
       echo "no Rust toolchain and no committed web/src/lib/wasm/$module.wasm" >&2
       exit 1

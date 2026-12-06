@@ -201,6 +201,7 @@ dependencies = [
  "critic",
  "kit",
  "lumiraw-core",
+ "rayon",
  "serde_json",
 ]
 

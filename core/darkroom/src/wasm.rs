@@ -40,6 +40,18 @@ fn progress(fraction: f32, code: &str) {
 
 // -- memory ----------------------------------------------------------------
 
+/// Start `n` threads for the pipeline before anything needs them, and say how
+/// many there are: one in the build without threads. Each is a worker the page
+/// starts, and none can start while this thread is blocked, so unlike
+/// `build_global` this does not wait for them; the page does, before it calls in
+/// again.
+#[no_mangle]
+pub extern "C" fn ar_threads(n: usize) -> usize {
+    // Read by the pool rayon starts the first time it is asked about.
+    std::env::set_var("RAYON_NUM_THREADS", n.max(1).to_string());
+    rayon::current_num_threads()
+}
+
 /// Hand JS a buffer to write into (the raw file, the database).
 #[no_mangle]
 pub extern "C" fn ar_alloc(len: usize) -> *mut u8 {
